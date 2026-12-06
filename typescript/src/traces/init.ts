@@ -7,7 +7,7 @@ import { OTLPTraceExporter as OtlpGrpcExporter } from "@opentelemetry/exporter-t
 import { OTLPTraceExporter as OtlpJsonExporter } from "@opentelemetry/exporter-trace-otlp-http";
 import { OTLPTraceExporter as OtlpProtoExporter } from "@opentelemetry/exporter-trace-otlp-proto";
 import { CompressionAlgorithm } from "@opentelemetry/otlp-exporter-base";
-import type { SpanExporter } from "@opentelemetry/sdk-trace-base";
+import type { SpanExporter } from "@opentelemetry/sdk-trace";
 import { LANGUAGE, PACKAGE_KEY, SDK_VERSION, type TlsOptions } from "../core/index.js";
 import {
   initTracingWith,
