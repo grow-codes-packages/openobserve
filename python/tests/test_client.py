@@ -129,6 +129,29 @@ def test_core_close_idempotent(server: MockServer) -> None:
     assert stopped == [1, 1]
 
 
+def test_tracing_and_log_client_after_close_are_cancelled(server: MockServer) -> None:
+    """SPEC 2.4: the tracing and log-client factories fail with CANCELLED and start nothing."""
+    c = client(server.url)
+    handle = c.init_tracing(sdk.TracingConfig(service_name="svc", set_global=False))
+    c.close()
+    assert handle.is_shut_down  # owned by the client
+    with pytest.raises(sdk.CancelledError, match=r"^openobserve\.init_tracing: client is closed"):
+        c.init_tracing(sdk.TracingConfig(service_name="svc", set_global=False))
+    with pytest.raises(sdk.CancelledError, match=r"^openobserve\.log_client: client is closed"):
+        c.log_client()
+
+
+async def test_async_tracing_and_log_client_after_close_are_cancelled(server: MockServer) -> None:
+    c = aclient(server.url)
+    handle = c.init_tracing(sdk.TracingConfig(service_name="svc", set_global=False))
+    await c.aclose()
+    assert handle.is_shut_down
+    with pytest.raises(sdk.CancelledError, match=r"^openobserve\.init_tracing: client is closed"):
+        c.init_tracing(sdk.TracingConfig(service_name="svc", set_global=False))
+    with pytest.raises(sdk.CancelledError, match=r"^openobserve\.log_client: client is closed"):
+        c.log_client()
+
+
 def test_from_env_and_raw_request(server: MockServer, monkeypatch: pytest.MonkeyPatch) -> None:
     env = {"OPENOBSERVE_URL": server.url, "OPENOBSERVE_USER": USER, "OPENOBSERVE_TOKEN": "tok-1"}
     with sdk.OpenObserveClient.from_env(env) as c:

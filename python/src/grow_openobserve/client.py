@@ -64,6 +64,8 @@ _HEALTH_PATH = "/healthz"
 
 
 _HEALTH = Request("GET", _HEALTH_PATH, operation="health", raise_for_status=False, max_retries=0)
+_INIT_TRACING = "openobserve.init_tracing"
+_LOG_CLIENT = "openobserve.log_client"
 
 
 def _health_from_response(resp: Response) -> HealthStatus:
@@ -216,8 +218,9 @@ class OpenObserveClient:
 
         Records get ``resource`` (e.g. ``service.name``), default redaction and trace
         correlation from the active OpenTelemetry span. :meth:`close` of this client also
-        closes the log clients it created.
+        closes the log clients it created; :class:`CancelledError` once the client is closed.
         """
+        self._resources.ensure_open(_LOG_CLIENT)
         log_client = BatchingLogClient(
             self.log_exporter(stream, protocol=protocol),
             options=options,
@@ -229,8 +232,15 @@ class OpenObserveClient:
         return log_client
 
     def init_tracing(self, config: TracingConfig, *, stream: str | None = None) -> TracingHandle:
-        """:func:`~grow_openobserve.init_tracing` with this client's connection settings."""
-        return init_tracing(config, openobserve=self.config, stream=stream)
+        """:func:`~grow_openobserve.init_tracing` with this client's connection settings.
+
+        :meth:`close` shuts the handle down. :class:`CancelledError` once the client is closed
+        (SPEC 2.4: never ``CONFIG``, nothing is started).
+        """
+        self._resources.ensure_open(_INIT_TRACING)
+        handle = init_tracing(config, openobserve=self.config, stream=stream)
+        self._resources.register(handle.shutdown, operation=_INIT_TRACING)
+        return handle
 
     def close(self) -> None:
         """Flush log clients, stop background resources and close connections (idempotent)."""
@@ -346,6 +356,7 @@ class AsyncOpenObserveClient:
         protocol: LogProtocol = "json",
     ) -> AsyncBatchingLogClient:
         """See :meth:`OpenObserveClient.log_client`; must be called inside a running loop."""
+        self._resources.ensure_open(_LOG_CLIENT)
         log_client = AsyncBatchingLogClient(
             self.log_exporter(stream, protocol=protocol),
             options=options,
@@ -357,8 +368,11 @@ class AsyncOpenObserveClient:
         return log_client
 
     def init_tracing(self, config: TracingConfig, *, stream: str | None = None) -> TracingHandle:
-        """See :meth:`OpenObserveClient.init_tracing`."""
-        return init_tracing(config, openobserve=self.config, stream=stream)
+        """See :meth:`OpenObserveClient.init_tracing` (:meth:`aclose` shuts the handle down)."""
+        self._resources.ensure_open(_INIT_TRACING)
+        handle = init_tracing(config, openobserve=self.config, stream=stream)
+        self._resources.register(handle.shutdown, operation=_INIT_TRACING)
+        return handle
 
     async def aclose(self) -> None:
         """Flush log clients, stop background resources and close connections (idempotent)."""
