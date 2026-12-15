@@ -1,6 +1,7 @@
 // Service-owned: the OpenObserve client (API.md §1) and its service modules.
 
 import {
+  CancelledError,
   type HealthStatus,
   HttpTransport,
   type TransportOptions,
@@ -19,7 +20,7 @@ import { OpenObserveStreams } from "./logs/streams.js";
 import { OpenObserveTraceQuery } from "./traces/query.js";
 import { initTracing, type OpenObserveTracingConfig } from "./traces/init.js";
 import type { InitTracingOptions, TracingHandle } from "./tracing/index.js";
-import type { LogExporter } from "./logging/index.js";
+import type { LogExporter, TailHandle } from "./logging/index.js";
 
 export type { CallOptions } from "./http.js";
 
@@ -48,6 +49,8 @@ export class OpenObserveClient implements ClientContext {
   readonly admin: OpenObserveAdmin;
   readonly #transport: HttpTransport;
   readonly #logClients = new Set<BatchingLogClient>();
+  readonly #tracingHandles = new Set<TracingHandle>();
+  readonly #tails = new Set<TailHandle>();
   #closed: Promise<void> | null = null;
 
   /** Accepts a {@link OpenObserveConfig} or plain options. */
@@ -79,12 +82,49 @@ export class OpenObserveClient implements ClientContext {
     return this.#transport;
   }
 
+  #isClosed(): boolean {
+    return this.#closed !== null || this.#transport.closed;
+  }
+
+  /** @internal Throws `CancelledError` once {@link close} has been called. */
+  ensureOpen(operation: string): void {
+    if (this.#isClosed()) {
+      throw new CancelledError(`${operation}: client is closed`);
+    }
+  }
+
+  #own<T>(set: Set<T>, resource: T, stop: () => Promise<void>, operation: string): T {
+    if (this.#isClosed()) {
+      void Promise.allSettled([stop()]);
+      throw new CancelledError(`${operation}: client is closed`);
+    }
+    set.add(resource);
+    return resource;
+  }
+
+  /** @internal Tracks an active tail handle so {@link close} stops it. */
+  trackTail(handle: TailHandle, operation: string): TailHandle {
+    if (this.#isClosed()) {
+      handle.stop();
+      throw new CancelledError(`${operation}: client is closed`);
+    }
+    const tracked: TailHandle = {
+      stop: (): void => {
+        this.#tails.delete(tracked);
+        handle.stop();
+      },
+    };
+    this.#tails.add(tracked);
+    return tracked;
+  }
+
   /**
    * Unauthenticated liveness: `GET /healthz` → `{"status":"ok"}`. Never throws for an unhealthy
    * or unreachable service (only `CANCELLED` and `CONFIG`).
    */
   health(options: CallOptions = {}): Promise<HealthStatus> {
     return probeHealth(async () => {
+      this.ensureOpen("health");
       const res = await requestJson(this, { path: "/healthz", operation: "health", ...options });
       const { status, ...details } = obj(res.data);
       return healthStatus(typeof status === "string" ? status : "ok", details);
@@ -96,6 +136,7 @@ export class OpenObserveClient implements ClientContext {
    * `AuthenticationError` on bad or missing credentials.
    */
   async ping(options: CallOptions = {}): Promise<number> {
+    this.ensureOpen("ping");
     const start = performance.now();
     await this.#transport.get(orgPath(this, "config"), {
       operation: "ping",
@@ -107,6 +148,7 @@ export class OpenObserveClient implements ClientContext {
 
   /** Server version from the authenticated `GET /api/{org}/config` (e.g. `v1.1.2`). */
   async serverVersion(options: CallOptions = {}): Promise<string> {
+    this.ensureOpen("serverVersion");
     const res = await requestJson(this, {
       path: orgPath(this, "config"),
       operation: "serverVersion",
@@ -124,10 +166,10 @@ export class OpenObserveClient implements ClientContext {
    * {@link close}.
    */
   logClient(options: OpenObserveLogClientOptions = {}): BatchingLogClient {
+    this.ensureOpen("logClient");
     const { stream, protocol, ...batching } = options;
     const client = new BatchingLogClient(this.logExporter(stream, protocol), batching);
-    this.#logClients.add(client);
-    return client;
+    return this.#own(this.#logClients, client, () => client.close(), "logClient");
   }
 
   /**
@@ -138,6 +180,7 @@ export class OpenObserveClient implements ClientContext {
     stream: string = this.config.stream,
     protocol: "json" | "otlp" = "json",
   ): LogExporter {
+    this.ensureOpen("logExporter");
     return protocol === "otlp"
       ? new OpenObserveOtlpLogExporter(this.logs, stream)
       : new OpenObserveLogExporter(this.logs, stream);
@@ -145,27 +188,44 @@ export class OpenObserveClient implements ClientContext {
 
   /**
    * {@link initTracing} with this client's connection settings (URL, org, credentials and
-   * `tracesStream`); `config.openobserve` is ignored. Call `shutdown()` on the handle before exit.
+   * `tracesStream`); `config.openobserve` is ignored. The handle is shut down by {@link close}
+   * (you may also call `shutdown()` on it earlier).
    */
   initTracing(config: OpenObserveTracingConfig, options: InitTracingOptions = {}): TracingHandle {
-    return initTracing({ ...config, openobserve: this.config }, options);
+    this.ensureOpen("initTracing");
+    const handle = initTracing({ ...config, openobserve: this.config }, options);
+    return this.#own(this.#tracingHandles, handle, () => handle.shutdown(), "initTracing");
   }
 
   /** A {@link LogQueryClient} on a stream (default: the config's `stream`). */
   logQuery(stream: string = this.config.stream): OpenObserveLogQuery {
-    return new OpenObserveLogQuery(this.logs, this.streams, stream);
+    this.ensureOpen("logQuery");
+    return new OpenObserveLogQuery(this, this.logs, this.streams, stream);
   }
 
   /** A {@link TraceQueryClient} on a traces stream (default: the config's `tracesStream`). */
   traceQuery(stream: string = this.config.tracesStream): OpenObserveTraceQuery {
+    this.ensureOpen("traceQuery");
     return new OpenObserveTraceQuery(this, stream);
   }
 
-  /** Flushes and closes every log client made by {@link logClient}, then releases connections. Idempotent. */
+  /**
+   * Stops active tails, flushes and closes every log client made by {@link logClient}, and shuts
+   * down every tracing handle made by {@link initTracing}, then releases connections. Idempotent.
+   */
   close(): Promise<void> {
     this.#closed ??= (async () => {
-      await Promise.allSettled([...this.#logClients].map((c) => c.close()));
+      const logClients = [...this.#logClients];
+      const tracingHandles = [...this.#tracingHandles];
+      const tails = [...this.#tails];
       this.#logClients.clear();
+      this.#tracingHandles.clear();
+      this.#tails.clear();
+      for (const tail of tails) tail.stop();
+      await Promise.allSettled([
+        ...logClients.map((c) => c.close()),
+        ...tracingHandles.map((h) => h.shutdown()),
+      ]);
       await this.#transport.close();
     })();
     return this.#closed;

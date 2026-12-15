@@ -697,4 +697,39 @@ fn tail_outside_runtime_is_config_error() {
         .tail("app", Arc::new(|_| {}), LogTailOptions::default())
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::Config);
+
+    tokio::runtime::Runtime::new().unwrap().block_on(c.close());
+    let err = c
+        .logs()
+        .tail(" ", Arc::new(|_| {}), LogTailOptions::default())
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Cancelled);
+    assert!(!err.is_retryable());
+    assert_eq!(err.message(), "logs.tail: client is closed");
+}
+
+#[tokio::test]
+async fn tail_stops_on_client_close_and_rejects_after_close() {
+    let server = MockServer::start().await;
+    let c = client(&server);
+    let handle = c
+        .logs()
+        .tail(
+            "app",
+            Arc::new(|_| {}),
+            LogTailOptions::default().interval(Duration::from_secs(60)),
+        )
+        .unwrap();
+    assert!(!handle.is_stopped());
+
+    c.close().await;
+
+    assert!(handle.is_stopped());
+    let err = c
+        .logs()
+        .tail("app", Arc::new(|_| {}), LogTailOptions::default())
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Cancelled);
+    assert!(!err.is_retryable());
+    assert_eq!(err.message(), "logs.tail: client is closed");
 }

@@ -9,7 +9,7 @@ import {
   type TailOptions,
 } from "../logging/index.js";
 import { ValidationError } from "../core/index.js";
-import { sqlIdent, sqlString, streamName } from "../http.js";
+import { type ClientContext, sqlIdent, sqlString, streamName } from "../http.js";
 import type { OpenObserveLogs, SearchOptions } from "./logs.js";
 import type { OpenObserveStreams } from "./streams.js";
 import { rowToLogRecord } from "./records.js";
@@ -40,14 +40,21 @@ export function textQuerySql(stream: string, text: string, order: "asc" | "desc"
  * stream's full-text keys, case-insensitive). The cursor is a row offset.
  */
 export class OpenObserveLogQuery extends BaseLogQueryClient {
+  readonly #ctx: ClientContext;
   readonly #logs: OpenObserveLogs;
   readonly #streams: OpenObserveStreams;
   /** The stream queried by text queries, `listLabels` and `tail`. */
   readonly stream: string;
 
   /** @internal Use `client.logQuery()`. */
-  constructor(logs: OpenObserveLogs, streams: OpenObserveStreams, stream: string) {
+  constructor(
+    ctx: ClientContext,
+    logs: OpenObserveLogs,
+    streams: OpenObserveStreams,
+    stream: string,
+  ) {
     super();
+    this.#ctx = ctx;
     this.#logs = logs;
     this.#streams = streams;
     this.stream = streamName(stream, "", "logging.query");
@@ -83,7 +90,10 @@ export class OpenObserveLogQuery extends BaseLogQueryClient {
     onRecord: (record: LogRecord) => void,
     opts: TailOptions = {},
   ): TailHandle {
-    if (isSqlQuery(query)) return super.tail(query, onRecord, opts);
+    this.#ctx.ensureOpen("logs.tail");
+    if (isSqlQuery(query)) {
+      return this.#ctx.trackTail(super.tail(query, onRecord, opts), "logs.tail");
+    }
     return this.#logs.tail(
       this.stream,
       (row) => {

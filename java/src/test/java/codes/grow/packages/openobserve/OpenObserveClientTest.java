@@ -7,6 +7,7 @@ import codes.grow.packages.openobserve.core.AuthenticationException;
 import codes.grow.packages.openobserve.core.CancelledException;
 import codes.grow.packages.openobserve.core.ConfigException;
 import codes.grow.packages.openobserve.core.EnvReader;
+import codes.grow.packages.openobserve.core.ErrorCode;
 import codes.grow.packages.openobserve.core.HealthStatus;
 import codes.grow.packages.openobserve.core.Hooks;
 import codes.grow.packages.openobserve.core.Logger;
@@ -17,18 +18,27 @@ import codes.grow.packages.openobserve.core.TlsOptions;
 import codes.grow.packages.openobserve.core.UnsupportedException;
 import codes.grow.packages.openobserve.logging.BatchingLogClient;
 import codes.grow.packages.openobserve.logging.LogInput;
+import codes.grow.packages.openobserve.logging.TailHandle;
+import codes.grow.packages.openobserve.logging.TailOptions;
 import codes.grow.packages.openobserve.logs.JsonLogExporter;
+import codes.grow.packages.openobserve.logs.LogTailOptions;
 import codes.grow.packages.openobserve.logs.OtlpLogExporter;
 import codes.grow.packages.openobserve.testing.ConformanceReport;
 import codes.grow.packages.openobserve.testing.ConformanceRunner;
+import codes.grow.packages.openobserve.tracing.Tracing;
 import codes.grow.packages.openobserve.tracing.TracingConfig;
 import codes.grow.packages.openobserve.tracing.TracingHandle;
+import io.opentelemetry.api.GlobalOpenTelemetry;
+import io.opentelemetry.api.OpenTelemetry;
 import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Base64;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -222,6 +232,193 @@ class OpenObserveClientTest {
       assertThat(r.header("Authorization")).isEqualTo(basic(Fixtures.USER, Fixtures.PASSWORD));
       assertThat(r.header("stream-name")).isEqualTo("default");
     }
+  }
+
+  private static long countThreads(String name) {
+    return Thread.getAllStackTraces().keySet().stream()
+        .filter(t -> name.equals(t.getName()) && t.isAlive())
+        .count();
+  }
+
+  private static void assertClosedCancelled(Throwable err, String operation) {
+    assertThat(err).isInstanceOf(CancelledException.class);
+    CancelledException ce = (CancelledException) err;
+    assertThat(ce.code()).isEqualTo(ErrorCode.CANCELLED);
+    assertThat(ce.retryable()).isFalse();
+    assertThat(ce.getMessage()).isEqualTo(operation + ": client is closed");
+  }
+
+  @Test
+  void closedClientRejectsLogClientAndExporterBeforeStartingResources() {
+    OpenObserveClient c = client();
+    c.close();
+    long beforeThreads = countThreads("grow-openobserve-log-batch");
+
+    assertThatThrownBy(c::logClient).satisfies(err -> assertClosedCancelled(err, "logClient"));
+    assertThatThrownBy(() -> c.logClient(null))
+        .satisfies(err -> assertClosedCancelled(err, "logClient"));
+    // Invalid blank stream would throw ValidationException on an open client; closed wins first
+    LogClientOptions invalidStream = LogClientOptions.builder().stream(" ").build();
+    assertThatThrownBy(() -> c.logClient(invalidStream))
+        .satisfies(err -> assertClosedCancelled(err, "logClient"));
+    assertThatThrownBy(() -> c.logExporter(" ", false))
+        .satisfies(err -> assertClosedCancelled(err, "logExporter"));
+    assertThatThrownBy(() -> c.logExporter("s", true))
+        .satisfies(err -> assertClosedCancelled(err, "logExporter"));
+
+    assertThat(countThreads("grow-openobserve-log-batch")).isEqualTo(beforeThreads);
+  }
+
+  @Test
+  void closedClientRejectsInitTracingBeforeValidationAndGlobalMutation() {
+    GlobalOpenTelemetry.resetForTest();
+    try {
+      OpenObserveClient c = client();
+      c.close();
+      OpenTelemetry beforeTracing = Tracing.openTelemetry();
+
+      TracingConfig validGlobal = TracingConfig.builder("svc").setGlobal(true).build();
+      assertThatThrownBy(() -> c.initTracing(validGlobal))
+          .satisfies(err -> assertClosedCancelled(err, "initTracing"));
+      assertThat(GlobalOpenTelemetry.isSet()).isFalse();
+      assertThat(Tracing.openTelemetry()).isSameAs(beforeTracing);
+
+      // Invalid propagator would throw ConfigException on an open client; closed wins first
+      TracingConfig invalidPropagator =
+          TracingConfig.builder("svc")
+              .setGlobal(false)
+              .propagators(List.of("unsupported-propagator"))
+              .build();
+      assertThatThrownBy(() -> c.initTracing(invalidPropagator))
+          .satisfies(err -> assertClosedCancelled(err, "initTracing"));
+      assertThatThrownBy(() -> c.initTracing(null))
+          .satisfies(err -> assertClosedCancelled(err, "initTracing"));
+      assertThat(GlobalOpenTelemetry.isSet()).isFalse();
+      assertThat(Tracing.openTelemetry()).isSameAs(beforeTracing);
+    } finally {
+      GlobalOpenTelemetry.resetForTest();
+    }
+  }
+
+  @Test
+  void closeShutsDownInitTracingHandle() {
+    server.fallback(ex -> MockServer.send(ex, 200, ""));
+    OpenObserveClient c = client();
+    TracingHandle h =
+        c.initTracing(
+            TracingConfig.builder("svc")
+                .setGlobal(false)
+                .compression(TracingConfig.Compression.NONE)
+                .build());
+    assertThat(h.isShutdown()).isFalse();
+    c.close();
+    assertThat(h.isShutdown()).isTrue();
+    c.close();
+    h.shutdown();
+  }
+
+  @Test
+  void lateRegisterClosesResourceAndThrowsCancelled() {
+    OpenObserveClient c = client();
+    c.close();
+
+    AtomicInteger closedCount = new AtomicInteger();
+    assertThatThrownBy(() -> c.register(closedCount::incrementAndGet))
+        .satisfies(err -> assertClosedCancelled(err, "register"));
+    assertThat(closedCount).hasValue(1);
+
+    AtomicInteger tracingClosed = new AtomicInteger();
+    assertThatThrownBy(() -> c.register(tracingClosed::incrementAndGet, "initTracing"))
+        .satisfies(err -> assertClosedCancelled(err, "initTracing"));
+    assertThat(tracingClosed).hasValue(1);
+
+    assertThatThrownBy(
+            () ->
+                c.register(
+                    () -> {
+                      throw new IllegalStateException("close boom");
+                    }))
+        .satisfies(err -> assertClosedCancelled(err, "register"));
+  }
+
+  @Test
+  void closedClientRejectsTailBeforeStartingExecutor() {
+    OpenObserveClient c = client();
+    var query = c.logQuery();
+    c.close();
+    long beforeThreads = countThreads("openobserve-tail");
+
+    assertThatThrownBy(() -> c.logs().tail(" ", null, null))
+        .satisfies(err -> assertClosedCancelled(err, "logs.tail"));
+    assertThatThrownBy(() -> query.tail("hello", null, null))
+        .satisfies(err -> assertClosedCancelled(err, "logs.tail"));
+
+    assertThat(countThreads("openobserve-tail")).isEqualTo(beforeThreads);
+  }
+
+  @Test
+  void closeStopsActiveTails() throws Exception {
+    CountDownLatch polled = new CountDownLatch(2);
+    server.fallback(
+        ex -> {
+          polled.countDown();
+          MockServer.send(ex, 200, "{\"hits\":[]}");
+        });
+    OpenObserveClient c = client();
+    long baselineThreads = countThreads("openobserve-tail");
+    TailHandle logsTail =
+        c.logs()
+            .tail(
+                "default",
+                row -> {},
+                LogTailOptions.builder().interval(Duration.ofMillis(20)).build());
+    TailHandle queryTail =
+        c.logQuery().tail("hello", rec -> {}, new TailOptions(null, Duration.ofMillis(20), null));
+    try {
+      assertThat(polled.await(5, TimeUnit.SECONDS)).isTrue();
+      assertThat(countThreads("openobserve-tail")).isGreaterThanOrEqualTo(baselineThreads + 2);
+      c.close();
+      assertThat(countThreads("openobserve-tail")).isEqualTo(baselineThreads);
+      int afterClose = server.requests().size();
+      Thread.sleep(60);
+      assertThat(server.requests().size()).isEqualTo(afterClose);
+    } finally {
+      logsTail.stop();
+      queryTail.stop();
+      c.close();
+    }
+  }
+
+  @Test
+  void tailRejectedWhileCloseIsFlushingResources() throws Exception {
+    OpenObserveClient c = client();
+    var query = c.logQuery();
+    CountDownLatch flushing = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    c.register(
+        () -> {
+          flushing.countDown();
+          release.await(5, TimeUnit.SECONDS);
+        });
+    Thread closer = new Thread(c::close, "test-openobserve-closer");
+    closer.start();
+    try {
+      assertThat(flushing.await(5, TimeUnit.SECONDS)).isTrue();
+      assertThat(c.isClosed()).isTrue();
+      assertThat(c.transport().isClosed()).isFalse();
+      long beforeThreads = countThreads("openobserve-tail");
+
+      assertThatThrownBy(() -> c.logs().tail("default", row -> {}, null))
+          .satisfies(err -> assertClosedCancelled(err, "logs.tail"));
+      assertThatThrownBy(() -> query.tail("hello", rec -> {}, null))
+          .satisfies(err -> assertClosedCancelled(err, "logs.tail"));
+
+      assertThat(countThreads("openobserve-tail")).isEqualTo(beforeThreads);
+    } finally {
+      release.countDown();
+      closer.join(5000);
+    }
+    assertThat(c.transport().isClosed()).isTrue();
   }
 
   @Test

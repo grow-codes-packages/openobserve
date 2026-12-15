@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"go.opentelemetry.io/otel"
 )
 
 // Client is the OpenObserve client. It is safe for concurrent use. Service APIs
@@ -21,10 +23,14 @@ type Client struct {
 	transport *httpTransport
 	auth      string
 
-	mu         sync.Mutex
-	logClients []*BatchingLogClient
-	closeOnce  sync.Once
-	closeErr   error
+	mu             sync.Mutex
+	closed         bool
+	logClients     []*BatchingLogClient
+	tracingHandles []*TracingHandle
+	tails          map[*tailHandle]struct{}
+	beforeRegister func() // test hook invoked before acquiring mu to register a resource
+	closeOnce      sync.Once
+	closeErr       error
 }
 
 // NewClient validates cfg and returns a client.
@@ -112,14 +118,24 @@ func (c *Client) ServerVersion(ctx context.Context) (string, error) {
 	return body.Version, nil
 }
 
-// Close flushes and closes every LogClient created by NewLogClient, then
-// releases the transport. It is idempotent; later calls return the first result.
+// Close flushes and closes every LogClient created by NewLogClient or
+// NewLogClientWith, shuts down every TracingHandle created by InitTracing,
+// stops active tails, and releases the transport. It is idempotent; later calls
+// return the first result.
 func (c *Client) Close() error {
 	c.closeOnce.Do(func() {
 		c.mu.Lock()
+		c.closed = true
 		clients := c.logClients
 		c.logClients = nil
+		tracers := c.tracingHandles
+		c.tracingHandles = nil
+		tails := c.tails
+		c.tails = nil
 		c.mu.Unlock()
+		for h := range tails {
+			h.Stop()
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), c.cfg.TotalTimeout)
 		defer cancel()
 		for _, lc := range clients {
@@ -127,9 +143,81 @@ func (c *Client) Close() error {
 				c.closeErr = err
 			}
 		}
+		for _, th := range tracers {
+			if err := th.Shutdown(ctx); err != nil && c.closeErr == nil {
+				c.closeErr = err
+			}
+		}
 		c.transport.close()
 	})
 	return c.closeErr
+}
+
+func closedError(operation string) error {
+	return &Error{Code: ErrorCodeCancelled, Message: operation + ": client is closed"}
+}
+
+func (c *Client) checkOpen(operation string) error {
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	if closed {
+		return closedError(operation)
+	}
+	return nil
+}
+
+func (c *Client) registerLogClient(lc *BatchingLogClient) bool {
+	if c.beforeRegister != nil {
+		c.beforeRegister()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return false
+	}
+	c.logClients = append(c.logClients, lc)
+	return true
+}
+
+func (c *Client) registerTracingHandle(h *TracingHandle, setGlobal bool) bool {
+	if c.beforeRegister != nil {
+		c.beforeRegister()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return false
+	}
+	h.config.DisableSetGlobal = !setGlobal
+	c.tracingHandles = append(c.tracingHandles, h)
+	if setGlobal {
+		otel.SetTracerProvider(h.TracerProvider())
+		otel.SetTextMapPropagator(h.Propagator())
+	}
+	return true
+}
+
+func (c *Client) registerTail(h *tailHandle) bool {
+	if c.beforeRegister != nil {
+		c.beforeRegister()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return false
+	}
+	if c.tails == nil {
+		c.tails = map[*tailHandle]struct{}{}
+	}
+	c.tails[h] = struct{}{}
+	return true
+}
+
+func (c *Client) unregisterTail(h *tailHandle) {
+	c.mu.Lock()
+	delete(c.tails, h)
+	c.mu.Unlock()
 }
 
 // ---------------------------------------------------------------------------

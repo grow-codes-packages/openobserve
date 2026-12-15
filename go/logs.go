@@ -526,6 +526,9 @@ type LogTailOptions struct {
 // full-row equality, so exact duplicates within that window are delivered once.
 func (l *Logs) Tail(ctx context.Context, stream string, onRow func(row map[string]any), opts LogTailOptions) (TailHandle, error) {
 	const op = "logs.tail"
+	if err := l.c.checkOpen(op); err != nil {
+		return nil, err
+	}
 	s, err := streamArg(op, stream)
 	if err != nil {
 		return nil, err
@@ -547,7 +550,7 @@ func (l *Logs) Tail(ctx context.Context, stream string, onRow func(row map[strin
 		overlap:  opts.Overlap.Microseconds(),
 		onRow:    onRow,
 		onError:  opts.OnError,
-	}, opts.Start, opts.Interval), nil
+	}, opts.Start, opts.Interval)
 }
 
 // OTLPIngestResult is the outcome of Logs.IngestOTLP.

@@ -454,6 +454,7 @@ export class OpenObserveLogs {
    * window are delivered once.
    */
   tail(stream: string, onRow: (row: JsonObject) => void, opts: LogTailOptions = {}): TailHandle {
+    this.#ctx.ensureOpen("logs.tail");
     const name = streamName(stream, "", "logs.tail");
     const intervalMs = opts.intervalMs ?? 1000;
     const overlap = Math.max(0, opts.overlapMs ?? 1000) * 1000;
@@ -506,13 +507,16 @@ export class OpenObserveLogs {
       timer.unref();
     };
     schedule();
-    return {
-      stop(): void {
-        stopped = true;
-        clearTimeout(timer);
-        controller.abort();
+    return this.#ctx.trackTail(
+      {
+        stop(): void {
+          stopped = true;
+          clearTimeout(timer);
+          controller.abort();
+        },
       },
-    };
+      "logs.tail",
+    );
   }
 }
 

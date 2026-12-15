@@ -71,19 +71,25 @@ final class RowTailer {
               th.setDaemon(true);
               return th;
             });
-    exec.scheduleWithFixedDelay(this::poll, 0, interval.toMillis(), TimeUnit.MILLISECONDS);
     AtomicBoolean done = new AtomicBoolean();
-    return () -> {
-      if (done.compareAndSet(false, true)) {
-        stopped = true;
-        exec.shutdownNow();
-        try {
-          exec.awaitTermination(5, TimeUnit.SECONDS);
-        } catch (InterruptedException e) {
-          Thread.currentThread().interrupt();
-        }
-      }
-    };
+    TailHandle[] ref = new TailHandle[1];
+    TailHandle handle =
+        () -> {
+          if (done.compareAndSet(false, true)) {
+            stopped = true;
+            api.unregister(ref[0]);
+            exec.shutdownNow();
+            try {
+              exec.awaitTermination(5, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+            }
+          }
+        };
+    ref[0] = handle;
+    exec.scheduleWithFixedDelay(this::poll, 0, interval.toMillis(), TimeUnit.MILLISECONDS);
+    api.register(handle, "logs.tail");
+    return handle;
   }
 
   void poll() {

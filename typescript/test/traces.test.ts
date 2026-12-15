@@ -1,6 +1,10 @@
 import { gunzipSync } from "node:zlib";
-import { afterEach, describe, expect, it } from "vitest";
+import { context, propagation, trace } from "@opentelemetry/api";
+import { W3CTraceContextPropagator } from "@opentelemetry/core";
+import type { SpanProcessor } from "@opentelemetry/sdk-trace";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  CancelledError,
   ConfigError,
   NotFoundError,
   OpenObserveClient,
@@ -364,6 +368,162 @@ describe("initTracing", () => {
     expect(req.headers.authorization).toMatch(/^Basic /);
     expect(client.logExporter().constructor.name).toBe("OpenObserveLogExporter");
     expect(client.logExporter("x", "otlp").constructor.name).toBe("OpenObserveOtlpLogExporter");
+  });
+
+  it("client.close() shuts down tracing handles created by client.initTracing", async () => {
+    const s = await startServer(() => ({
+      status: 200,
+      headers: { "content-type": "application/x-protobuf" },
+      body: "",
+    }));
+    servers.push(s);
+    const client = new OpenObserveClient({ url: s.url, ...creds, tracesStream: "Client.Close" });
+    clients.push(client);
+    const handle = client.initTracing({
+      serviceName: "svc-close",
+      setGlobal: true,
+      compression: "none",
+    });
+    const registered = trace.getTracerProvider() as { getDelegate?: () => unknown };
+    expect(registered.getDelegate?.()).toBe(handle.tracerProvider);
+
+    handle.tracer("t").startSpan("op-on-close").end();
+    await client.close();
+    await client.close();
+
+    // Closing the client flushed and shut down the tracing handle and unregistered globals.
+    expect(s.requests).toHaveLength(1);
+    expect(s.requests[0]!.headers["stream-name"]).toBe("client_close");
+    const after = trace.getTracerProvider() as { getDelegate?: () => unknown };
+    expect(after.getDelegate?.()).not.toBe(handle.tracerProvider);
+    await handle.shutdown();
+  });
+
+  it("client.initTracing on a closed client throws CANCELLED before config validation or OTel globals", async () => {
+    const s = await startServer(() => ({
+      status: 200,
+      headers: { "content-type": "application/x-protobuf" },
+      body: "",
+    }));
+    servers.push(s);
+    const client = new OpenObserveClient({ url: s.url, ...creds });
+    await client.close();
+
+    const beforeProvider = (
+      trace.getTracerProvider() as { getDelegate?: () => unknown }
+    ).getDelegate?.();
+    const beforeFields = propagation.fields();
+    const setProviderSpy = vi.spyOn(trace, "setGlobalTracerProvider");
+    const setPropagatorSpy = vi.spyOn(propagation, "setGlobalPropagator");
+    const setContextSpy = vi.spyOn(context, "setGlobalContextManager");
+
+    try {
+      let thrown: unknown;
+      try {
+        client.initTracing({ serviceName: "svc-closed", setGlobal: true });
+      } catch (err) {
+        thrown = err;
+      }
+      expect(thrown).toBeInstanceOf(CancelledError);
+      expect(thrown).not.toBeInstanceOf(ConfigError);
+      expect(thrown).toMatchObject({
+        code: "CANCELLED",
+        retryable: false,
+        message: "initTracing: client is closed",
+      });
+
+      // Invalid tracing config still fails with CANCELLED, never ConfigError.
+      let invalidThrown: unknown;
+      try {
+        client.initTracing({ serviceName: " ", setGlobal: true });
+      } catch (err) {
+        invalidThrown = err;
+      }
+      expect(invalidThrown).toBeInstanceOf(CancelledError);
+      expect(invalidThrown).not.toBeInstanceOf(ConfigError);
+      expect(invalidThrown).toMatchObject({
+        code: "CANCELLED",
+        retryable: false,
+        message: "initTracing: client is closed",
+      });
+
+      // OTel globals were not mutated and no spans or requests were emitted.
+      const afterProvider = (
+        trace.getTracerProvider() as { getDelegate?: () => unknown }
+      ).getDelegate?.();
+      expect(afterProvider).toBe(beforeProvider);
+      expect(propagation.fields()).toEqual(beforeFields);
+      expect(setProviderSpy).not.toHaveBeenCalled();
+      expect(setPropagatorSpy).not.toHaveBeenCalled();
+      expect(setContextSpy).not.toHaveBeenCalled();
+      expect(s.requests).toHaveLength(0);
+    } finally {
+      setProviderSpy.mockRestore();
+      setPropagatorSpy.mockRestore();
+      setContextSpy.mockRestore();
+    }
+  });
+
+  it("client.initTracing shuts down handle and throws CANCELLED if client.close() races inside a callback", async () => {
+    const s = await startServer(() => ({
+      status: 200,
+      headers: { "content-type": "application/x-protobuf" },
+      body: "",
+    }));
+    servers.push(s);
+    const client = new OpenObserveClient({ url: s.url, ...creds });
+    clients.push(client);
+
+    const beforeProvider = (
+      trace.getTracerProvider() as { getDelegate?: () => unknown }
+    ).getDelegate?.();
+    let shutdownCalled = false;
+    const spyProcessor: SpanProcessor = {
+      onStart: () => undefined,
+      onEnd: () => undefined,
+      forceFlush: () => Promise.resolve(),
+      shutdown: () => {
+        shutdownCalled = true;
+        return Promise.resolve();
+      },
+    };
+    let closing: Promise<void> | undefined;
+    let thrown: unknown;
+    try {
+      client.initTracing(
+        {
+          serviceName: "svc-race",
+          setGlobal: true,
+          compression: "none",
+          propagators: ["race"],
+        },
+        {
+          spanProcessors: [spyProcessor],
+          propagators: {
+            race: () => {
+              closing = client.close();
+              return new W3CTraceContextPropagator();
+            },
+          },
+        },
+      );
+    } catch (err) {
+      thrown = err;
+    }
+
+    expect(thrown).toBeInstanceOf(CancelledError);
+    expect(thrown).toMatchObject({
+      code: "CANCELLED",
+      retryable: false,
+      message: "initTracing: client is closed",
+    });
+    await closing;
+    await expect.poll(() => shutdownCalled, { timeout: 5000 }).toBe(true);
+    const afterProvider = (
+      trace.getTracerProvider() as { getDelegate?: () => unknown }
+    ).getDelegate?.();
+    expect(afterProvider).toBe(beforeProvider);
+    expect(s.requests).toHaveLength(0);
   });
 
   it("native protocol sends OTLP/JSON (gzip) and env config is the default", async () => {

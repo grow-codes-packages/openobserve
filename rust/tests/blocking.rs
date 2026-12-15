@@ -104,6 +104,23 @@ fn blocking_client() {
     c.close();
     c.close();
     assert_eq!(c.ping().unwrap_err().code(), ErrorCode::Cancelled);
+    let log_err = c
+        .block_on(async { c.async_client().log_client(Default::default()) })
+        .unwrap_err();
+    assert_eq!(log_err.code(), ErrorCode::Cancelled);
+    assert!(!log_err.is_retryable());
+    assert_eq!(log_err.message(), "logClient: client is closed");
+    let trace_err = c
+        .block_on(async {
+            c.async_client().init_tracing(
+                sdk::tracing::TracingConfig::new("svc").with_set_global(false),
+                None,
+            )
+        })
+        .unwrap_err();
+    assert_eq!(trace_err.code(), ErrorCode::Cancelled);
+    assert!(!trace_err.is_retryable());
+    assert_eq!(trace_err.message(), "initTracing: client is closed");
     let _ = Client::from_env();
     let bad = Config::builder()
         .ca_cert_path("/nonexistent")

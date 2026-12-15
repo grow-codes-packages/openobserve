@@ -129,27 +129,203 @@ def test_core_close_idempotent(server: MockServer) -> None:
     assert stopped == [1, 1]
 
 
-def test_tracing_and_log_client_after_close_are_cancelled(server: MockServer) -> None:
+def test_tracing_and_log_client_after_close_are_cancelled(
+    server: MockServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """SPEC 2.4: the tracing and log-client factories fail with CANCELLED and start nothing."""
+    from opentelemetry import trace as otel_trace
+
+    from grow_openobserve import client as client_mod
+
     c = client(server.url)
     handle = c.init_tracing(sdk.TracingConfig(service_name="svc", set_global=False))
+    log_client = c.log_client()
     c.close()
     assert handle.is_shut_down  # owned by the client
+    assert log_client.processor._closed
+
+    started: list[str] = []
+    monkeypatch.setattr(client_mod, "init_tracing", lambda *a, **kw: started.append("tracing"))
+    monkeypatch.setattr(client_mod, "BatchingLogClient", lambda *a, **kw: started.append("log"))
+    provider_before = otel_trace.get_tracer_provider()
+
+    with pytest.raises(
+        sdk.CancelledError, match=r"^openobserve\.init_tracing: client is closed"
+    ) as t_info:
+        c.init_tracing(sdk.TracingConfig(service_name="svc", set_global=False))
+    assert t_info.value.code == sdk.ErrorCode.CANCELLED and not t_info.value.retryable
+
+    # Precedence over ConfigError and global state untouched
+    with pytest.raises(
+        sdk.CancelledError, match=r"^openobserve\.init_tracing: client is closed"
+    ) as t_bad:
+        c.init_tracing(sdk.TracingConfig(service_name="", set_global=True))
+    assert not isinstance(t_bad.value, sdk.ConfigError)
+    assert otel_trace.get_tracer_provider() is provider_before
+
+    with pytest.raises(
+        sdk.CancelledError, match=r"^openobserve\.log_client: client is closed"
+    ) as l_info:
+        c.log_client()
+    assert l_info.value.code == sdk.ErrorCode.CANCELLED and not l_info.value.retryable
+
+    # Precedence over ConfigError (invalid protocol)
+    with pytest.raises(
+        sdk.CancelledError, match=r"^openobserve\.log_client: client is closed"
+    ) as l_bad:
+        c.log_client(protocol="xml")  # type: ignore[arg-type]
+    assert not isinstance(l_bad.value, sdk.ConfigError)
+    assert started == []
+
+
+def test_tracing_and_log_client_racing_close(
+    server: MockServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Resources created concurrently with close() are stopped immediately and never returned."""
+    from grow_openobserve import client as client_mod
+
+    orig_init_tracing = client_mod.init_tracing
+    orig_batching = client_mod.BatchingLogClient
+    created_handles: list[sdk.TracingHandle] = []
+    created_logs: list[sdk.BatchingLogClient] = []
+
+    def spy_tracing(*args: Any, **kwargs: Any) -> sdk.TracingHandle:
+        h = orig_init_tracing(*args, **kwargs)
+        created_handles.append(h)
+        return h
+
+    def spy_log(*args: Any, **kwargs: Any) -> sdk.BatchingLogClient:
+        lc = orig_batching(*args, **kwargs)
+        created_logs.append(lc)
+        return lc
+
+    monkeypatch.setattr(client_mod, "init_tracing", spy_tracing)
+    monkeypatch.setattr(client_mod, "BatchingLogClient", spy_log)
+
+    c = client(server.url)
+    monkeypatch.setattr(c.resources, "ensure_open", lambda _op: None)  # close() wins the race
+    c.close()
+
     with pytest.raises(sdk.CancelledError, match=r"^openobserve\.init_tracing: client is closed"):
         c.init_tracing(sdk.TracingConfig(service_name="svc", set_global=False))
+    assert [h.is_shut_down for h in created_handles] == [True]
+
     with pytest.raises(sdk.CancelledError, match=r"^openobserve\.log_client: client is closed"):
         c.log_client()
+    assert len(created_logs) == 1
+    assert created_logs[0].processor._closed
+    assert created_logs[0].processor._shutdown_done
 
 
-async def test_async_tracing_and_log_client_after_close_are_cancelled(server: MockServer) -> None:
+async def test_async_tracing_and_log_client_after_close_are_cancelled(
+    server: MockServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from opentelemetry import trace as otel_trace
+
+    from grow_openobserve import client as client_mod
+
     c = aclient(server.url)
     handle = c.init_tracing(sdk.TracingConfig(service_name="svc", set_global=False))
+    log_client = c.log_client()
     await c.aclose()
     assert handle.is_shut_down
-    with pytest.raises(sdk.CancelledError, match=r"^openobserve\.init_tracing: client is closed"):
+    assert log_client.processor._closed
+
+    started: list[str] = []
+    monkeypatch.setattr(client_mod, "init_tracing", lambda *a, **kw: started.append("tracing"))
+    monkeypatch.setattr(
+        client_mod, "AsyncBatchingLogClient", lambda *a, **kw: started.append("log")
+    )
+    provider_before = otel_trace.get_tracer_provider()
+
+    with pytest.raises(
+        sdk.CancelledError, match=r"^openobserve\.init_tracing: client is closed"
+    ) as t_info:
         c.init_tracing(sdk.TracingConfig(service_name="svc", set_global=False))
+    assert t_info.value.code == sdk.ErrorCode.CANCELLED and not t_info.value.retryable
+
+    with pytest.raises(
+        sdk.CancelledError, match=r"^openobserve\.init_tracing: client is closed"
+    ) as t_bad:
+        c.init_tracing(sdk.TracingConfig(service_name="", set_global=True))
+    assert not isinstance(t_bad.value, sdk.ConfigError)
+    assert otel_trace.get_tracer_provider() is provider_before
+
+    with pytest.raises(
+        sdk.CancelledError, match=r"^openobserve\.log_client: client is closed"
+    ) as l_info:
+        c.log_client()
+    assert l_info.value.code == sdk.ErrorCode.CANCELLED and not l_info.value.retryable
+
+    with pytest.raises(
+        sdk.CancelledError, match=r"^openobserve\.log_client: client is closed"
+    ) as l_bad:
+        c.log_client(protocol="xml")  # type: ignore[arg-type]
+    assert not isinstance(l_bad.value, sdk.ConfigError)
+    assert started == []
+
+
+async def test_async_tracing_and_log_client_racing_aclose(
+    server: MockServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In-flight aclose() and post-ensure_open races never leak or return open resources."""
+    from grow_openobserve import client as client_mod
+
+    # 1. Mid-flight aclose(): closing a log_client yields, yet factories fail immediately.
+    c = aclient(server.url)
+    lc = c.log_client()
+    closing_started = asyncio.Event()
+    allow_finish = asyncio.Event()
+    orig_close = lc.close
+
+    async def slow_close(timeout_s: Any = None) -> None:
+        closing_started.set()
+        await allow_finish.wait()
+        await orig_close(timeout_s)
+
+    monkeypatch.setattr(lc, "close", slow_close)
+    close_task = asyncio.create_task(c.aclose())
+    await closing_started.wait()
+
     with pytest.raises(sdk.CancelledError, match=r"^openobserve\.log_client: client is closed"):
         c.log_client()
+    with pytest.raises(sdk.CancelledError, match=r"^openobserve\.init_tracing: client is closed"):
+        c.init_tracing(sdk.TracingConfig(service_name="svc", set_global=False))
+
+    allow_finish.set()
+    await close_task
+    assert lc.processor._closed
+    assert c._log_clients == []
+
+    # 2. Race between ensure_open() and registration after aclose() has marked the registry closed.
+    orig_init_tracing = client_mod.init_tracing
+    orig_async_batching = client_mod.AsyncBatchingLogClient
+    created_handles: list[sdk.TracingHandle] = []
+    created_logs: list[sdk.AsyncBatchingLogClient] = []
+
+    def spy_tracing(*args: Any, **kwargs: Any) -> sdk.TracingHandle:
+        h = orig_init_tracing(*args, **kwargs)
+        created_handles.append(h)
+        return h
+
+    def spy_async_log(*args: Any, **kwargs: Any) -> sdk.AsyncBatchingLogClient:
+        alc = orig_async_batching(*args, **kwargs)
+        created_logs.append(alc)
+        return alc
+
+    monkeypatch.setattr(client_mod, "init_tracing", spy_tracing)
+    monkeypatch.setattr(client_mod, "AsyncBatchingLogClient", spy_async_log)
+    monkeypatch.setattr(c.resources, "ensure_open", lambda _op: None)
+
+    with pytest.raises(sdk.CancelledError, match=r"^openobserve\.init_tracing: client is closed"):
+        c.init_tracing(sdk.TracingConfig(service_name="svc", set_global=False))
+    assert [h.is_shut_down for h in created_handles] == [True]
+
+    with pytest.raises(sdk.CancelledError, match=r"^openobserve\.log_client: client is closed"):
+        c.log_client()
+    assert len(created_logs) == 1
+    assert created_logs[0].processor._task is None
+    assert c._log_clients == []
 
 
 def test_from_env_and_raw_request(server: MockServer, monkeypatch: pytest.MonkeyPatch) -> None:

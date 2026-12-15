@@ -503,3 +503,99 @@ async fn init_tracing_exports_to_openobserve() {
     // from TracingConfig directly (connection from the environment)
     let _ = init_tracing(TracingConfig::new("env").with_set_global(false));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn init_tracing_handle_is_shut_down_by_client_close() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/default/v1/traces"))
+        .respond_with(
+            ResponseTemplate::new(200).insert_header("content-type", "application/x-protobuf"),
+        )
+        .mount(&server)
+        .await;
+    let c = client(&server);
+    let handle = c
+        .init_tracing(
+            TracingConfig::new("svc-close").with_set_global(false),
+            Some("close_stream"),
+        )
+        .unwrap();
+    let tracer = handle.tracer("test", None);
+    let mut span = tracer.start("flushed-on-close");
+    span.end();
+    assert!(!handle.is_shutdown());
+
+    c.close().await;
+
+    assert!(handle.is_shutdown());
+    handle.shutdown().await.unwrap();
+    let reqs = requests(&server).await;
+    assert!(
+        reqs.iter()
+            .any(|r| header(r, "stream-name").as_deref() == Some("close_stream")),
+        "expected spans flushed on client.close(): {reqs:?}"
+    );
+}
+
+#[tokio::test]
+async fn init_tracing_after_close_returns_cancelled_and_preserves_globals() {
+    let server = MockServer::start().await;
+    let c = client(&server);
+    c.close().await;
+
+    let span_valid_before = opentelemetry::global::tracer("closed-check")
+        .start("before")
+        .span_context()
+        .is_valid();
+    let propagator_fields_before =
+        opentelemetry::global::get_text_map_propagator(|p| p.fields().count());
+    assert!(!span_valid_before);
+    assert_eq!(propagator_fields_before, 0);
+
+    let err = c
+        .init_tracing(
+            TracingConfig::new("svc").with_set_global(true),
+            Some("traces"),
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Cancelled);
+    assert!(!err.is_retryable());
+    assert_eq!(err.message(), "initTracing: client is closed");
+
+    // Global tracer provider and propagator must not be mutated.
+    assert!(!opentelemetry::global::tracer("closed-check")
+        .start("after")
+        .span_context()
+        .is_valid());
+    assert_eq!(
+        opentelemetry::global::get_text_map_propagator(|p| p.fields().count()),
+        0
+    );
+
+    // Closed check runs before config validation, TLS loading, and stream validation.
+    let bad_cfg = TracingConfig::new("").with_tls(TlsConfig {
+        ca_cert_path: Some("/nonexistent/ca.pem".into()),
+        ..Default::default()
+    });
+    let err = c.init_tracing(bad_cfg, Some(" ")).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Cancelled);
+    assert!(!err.is_retryable());
+    assert_eq!(err.message(), "initTracing: client is closed");
+
+    assert!(requests(&server).await.is_empty());
+}
+
+#[test]
+fn init_tracing_after_close_outside_runtime_returns_cancelled() {
+    let c = sdk::OpenObserveClient::new(Config::builder().build().unwrap()).unwrap();
+    tokio::runtime::Runtime::new().unwrap().block_on(c.close());
+
+    // Outside a tokio runtime, an open client returns CONFIG; a closed client must return CANCELLED.
+    let err = c
+        .init_tracing(TracingConfig::new("svc").with_set_global(false), None)
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Cancelled);
+    assert!(!err.is_retryable());
+    assert_eq!(err.message(), "initTracing: client is closed");
+}

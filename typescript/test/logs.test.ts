@@ -547,4 +547,58 @@ describe("logs.tail", () => {
     const quiet = client.logs.tail("s", () => undefined, { intervalMs: 5 });
     quiet.stop();
   });
+
+  it("rejects tail on a closed client with CANCELLED before validation or timers", async () => {
+    const client = new OpenObserveClient({ url: "http://127.0.0.1:1" });
+    await client.close();
+    let thrown: unknown;
+    try {
+      client.logs.tail(" ", () => undefined);
+    } catch (err) {
+      thrown = err;
+    }
+    expect(thrown).toMatchObject({
+      name: "CancelledError",
+      code: "CANCELLED",
+      retryable: false,
+      message: "logs.tail: client is closed",
+    });
+  });
+
+  it("client.close() stops active logs.tail and rejects racing tail creation", async () => {
+    const { s, client } = await setup(() => ({ status: 200, body: { hits: [] } }));
+    const errors: unknown[] = [];
+    client.logs.tail("s", () => undefined, {
+      intervalMs: 5,
+      onError: (e) => errors.push(e),
+    });
+    await expect.poll(() => s.requests.length, { timeout: 5000 }).toBeGreaterThanOrEqual(1);
+    await client.close();
+    const countAfterClose = s.requests.length;
+    await new Promise((r) => setTimeout(r, 30));
+    expect(s.requests.length).toBe(countAfterClose);
+    expect(errors).toEqual([]);
+
+    // If client.close() races during tail setup, trackTail stops the handle and throws CANCELLED.
+    const racing = new OpenObserveClient({ url: "http://127.0.0.1:1" });
+    let raceClose: Promise<void> | undefined;
+    const racingDate = new Date();
+    racingDate.getTime = () => {
+      raceClose = racing.close();
+      return Date.now();
+    };
+    let thrown: unknown;
+    try {
+      racing.logs.tail("s", () => undefined, { start: racingDate, intervalMs: 5 });
+    } catch (err) {
+      thrown = err;
+    }
+    expect(thrown).toMatchObject({
+      name: "CancelledError",
+      code: "CANCELLED",
+      retryable: false,
+      message: "logs.tail: client is closed",
+    });
+    await raceClose;
+  });
 });

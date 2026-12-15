@@ -130,14 +130,18 @@ const TailOverlap = time.Second
 // debug level and polling continues. Use Logs.Tail for raw rows, a SQL filter
 // and an error callback.
 func (q *LogQuery) Tail(ctx context.Context, query string, onRecord func(LogRecord), opts TailOptions) (TailHandle, error) {
+	const op = "logs.tail"
+	if err := q.c.checkOpen(op); err != nil {
+		return nil, err
+	}
 	if onRecord == nil {
-		return nil, ValidationError("logs.tail", "onRecord is required")
+		return nil, ValidationError(op, "onRecord is required")
 	}
 	sql := q.buildSQL(query, OrderAsc)
 	return q.c.startTail(ctx, &rowTailer{
 		sqlFor: func(int64) string { return sql },
 		onRow:  func(row map[string]AttrValue) { onRecord(recordFromRow(row)) },
-	}, opts.Start, opts.Interval), nil
+	}, opts.Start, opts.Interval)
 }
 
 // DefaultTailPageSize is the default page size of one tail poll.
@@ -158,7 +162,7 @@ type rowTailer struct {
 }
 
 // startTail fills the defaults of t and polls every interval in a goroutine.
-func (c *Client) startTail(ctx context.Context, t *rowTailer, start time.Time, interval time.Duration) TailHandle {
+func (c *Client) startTail(ctx context.Context, t *rowTailer, start time.Time, interval time.Duration) (TailHandle, error) {
 	if interval <= 0 {
 		interval = time.Second
 	}
@@ -174,8 +178,13 @@ func (c *Client) startTail(ctx context.Context, t *rowTailer, start time.Time, i
 	t.c, t.floor, t.cursor, t.seen = c, start.UnixMicro(), start.UnixMicro(), map[[32]byte]int64{}
 	tctx, cancel := context.WithCancel(ctx)
 	h := &tailHandle{cancel: cancel, done: make(chan struct{})}
+	if !c.registerTail(h) {
+		cancel()
+		return nil, closedError("logs.tail")
+	}
 	go func() {
 		defer close(h.done)
+		defer c.unregisterTail(h)
 		defer cancel()
 		for {
 			t.poll(tctx)
@@ -184,7 +193,7 @@ func (c *Client) startTail(ctx context.Context, t *rowTailer, start time.Time, i
 			}
 		}
 	}()
-	return h
+	return h, nil
 }
 
 func (t *rowTailer) poll(ctx context.Context) {

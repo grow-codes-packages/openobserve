@@ -413,7 +413,24 @@ func InitTracing(ctx context.Context, cfg Config, tc TracingConfig) (*TracingHan
 }
 
 // InitTracing starts tracing with the client's configuration (see the
-// package-level InitTracing).
+// package-level InitTracing). Client.Close shuts down every handle it returns.
 func (c *Client) InitTracing(ctx context.Context, tc TracingConfig) (*TracingHandle, error) {
-	return InitTracing(ctx, c.cfg, tc)
+	const op = "initTracing"
+	if err := c.checkOpen(op); err != nil {
+		return nil, err
+	}
+	setGlobal := !tc.DisableSetGlobal
+	initCfg := tc
+	initCfg.DisableSetGlobal = true
+	h, err := InitTracing(ctx, c.cfg, initCfg)
+	if err != nil {
+		return nil, err
+	}
+	if !c.registerTracingHandle(h, setGlobal) {
+		shutCtx, cancel := context.WithTimeout(context.Background(), c.cfg.TotalTimeout)
+		defer cancel()
+		_ = h.Shutdown(shutCtx)
+		return nil, closedError(op)
+	}
+	return h, nil
 }

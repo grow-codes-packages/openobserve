@@ -204,6 +204,50 @@ fn sql_tail_outside_runtime() {
         std::task::Poll::Ready(r) => assert_eq!(r.unwrap_err().code(), ErrorCode::Config),
         std::task::Poll::Pending => panic!("tail should fail at once"),
     }
+
+    tokio::runtime::Runtime::new().unwrap().block_on(c.close());
+    let mut fut = q.tail("SELECT 1", Arc::new(|_| {}), TailOptions::default());
+    match fut.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(r) => {
+            let err = r.unwrap_err();
+            assert_eq!(err.code(), ErrorCode::Cancelled);
+            assert!(!err.is_retryable());
+            assert_eq!(err.message(), "logs.tail: client is closed");
+        }
+        std::task::Poll::Pending => panic!("tail should fail at once"),
+    }
+}
+
+#[tokio::test]
+async fn query_tail_stops_on_client_close_and_rejects_after_close() {
+    let server = MockServer::start().await;
+    let c = client(&server);
+    let q = c.log_query(Some("app")).unwrap();
+    let handle = q
+        .tail(
+            "SELECT * FROM \"app\"",
+            Arc::new(|_| {}),
+            TailOptions {
+                interval: Duration::from_secs(60),
+                start: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!handle.is_stopped());
+
+    c.close().await;
+
+    assert!(handle.is_stopped());
+    for query in ["SELECT 1", "needle"] {
+        let err = q
+            .tail(query, Arc::new(|_| {}), TailOptions::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Cancelled, "{query}");
+        assert!(!err.is_retryable());
+        assert_eq!(err.message(), "logs.tail: client is closed");
+    }
 }
 
 #[tokio::test]

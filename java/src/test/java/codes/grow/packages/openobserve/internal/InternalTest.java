@@ -4,11 +4,15 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import codes.grow.packages.openobserve.LogClientOptions;
+import codes.grow.packages.openobserve.OpenObserveConfig;
+import codes.grow.packages.openobserve.core.CancelledException;
 import codes.grow.packages.openobserve.core.ConflictException;
+import codes.grow.packages.openobserve.core.HttpTransport;
 import codes.grow.packages.openobserve.core.Json;
 import codes.grow.packages.openobserve.core.NotFoundException;
 import codes.grow.packages.openobserve.core.OpenObserveException;
 import codes.grow.packages.openobserve.core.PermissionDeniedException;
+import codes.grow.packages.openobserve.core.TransportConfig;
 import codes.grow.packages.openobserve.core.TransportResponse;
 import codes.grow.packages.openobserve.core.ValidationException;
 import codes.grow.packages.openobserve.logging.BatchOptions;
@@ -17,6 +21,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 
 class InternalTest {
@@ -93,5 +98,41 @@ class InternalTest {
     assertThat(o.redaction()).isNull();
     assertThat(o.stream()).contains("s");
     assertThat(LogClientOptions.defaults().stream()).isEmpty();
+  }
+
+  @Test
+  void standaloneApiTransportLifecycle() {
+    OpenObserveConfig cfg =
+        OpenObserveConfig.builder()
+            .url("http://127.0.0.1:5080")
+            .user("u@example.com")
+            .password("pw-1234")
+            .build();
+    HttpTransport transport = new HttpTransport(TransportConfig.builder(cfg.url()).build());
+    Api api = new Api(cfg, transport);
+    AtomicInteger closed = new AtomicInteger();
+    AutoCloseable resource = closed::incrementAndGet;
+    api.ensureOpen("logs.tail");
+    api.register(resource, "logs.tail");
+    api.unregister(resource);
+    assertThat(closed).hasValue(0);
+
+    transport.close();
+    assertThatThrownBy(() -> api.ensureOpen("logs.tail"))
+        .isInstanceOf(CancelledException.class)
+        .hasMessage("logs.tail: client is closed");
+    assertThatThrownBy(() -> api.register(resource, "logs.tail"))
+        .isInstanceOf(CancelledException.class)
+        .hasMessage("logs.tail: client is closed");
+    assertThat(closed).hasValue(1);
+    assertThatThrownBy(
+            () ->
+                api.register(
+                    () -> {
+                      throw new IllegalStateException("ignored");
+                    },
+                    "logs.tail"))
+        .isInstanceOf(CancelledException.class)
+        .hasMessage("logs.tail: client is closed");
   }
 }
