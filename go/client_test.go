@@ -1,13 +1,19 @@
 package openobserve
 
 import (
+	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
 
 func TestConfig(t *testing.T) {
@@ -312,4 +318,380 @@ func TestCaptureTransport(t *testing.T) {
 	if _, err := ct.RoundTrip(req); err == nil {
 		t.Fatal("expected error")
 	}
+}
+
+func assertClosedErr(t *testing.T, err error, wantOp string) {
+	t.Helper()
+	if !errors.Is(err, ErrCancelled) {
+		t.Fatalf("got %v, want ErrCancelled", err)
+	}
+	e := asError(t, err)
+	if e.Code != ErrorCodeCancelled || e.Retryable {
+		t.Fatalf("got %+v, want non-retryable CANCELLED", e)
+	}
+	wantMsg := wantOp + ": client is closed"
+	if e.Message != wantMsg {
+		t.Fatalf("message = %q, want %q", e.Message, wantMsg)
+	}
+}
+
+type failingShutdownProcessor struct {
+	mu   sync.Mutex
+	shut bool
+	err  error
+}
+
+func (p *failingShutdownProcessor) OnStart(context.Context, sdktrace.ReadWriteSpan) {}
+func (p *failingShutdownProcessor) OnEnd(sdktrace.ReadOnlySpan)                     {}
+func (p *failingShutdownProcessor) ForceFlush(context.Context) error                { return nil }
+func (p *failingShutdownProcessor) Shutdown(context.Context) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.shut = true
+	return p.err
+}
+
+func TestClientClosedFactories(t *testing.T) {
+	t.Run("closed client rejects factories before validation and globals", func(t *testing.T) {
+		prevTP, prevProp := otel.GetTracerProvider(), otel.GetTextMapPropagator()
+		sentinelTP := sdktrace.NewTracerProvider()
+		sentinelProp := propagation.NewCompositeTextMapPropagator(propagation.Baggage{})
+		otel.SetTracerProvider(sentinelTP)
+		otel.SetTextMapPropagator(sentinelProp)
+		t.Cleanup(func() {
+			otel.SetTracerProvider(prevTP)
+			otel.SetTextMapPropagator(prevProp)
+			_ = sentinelTP.Shutdown(context.Background())
+		})
+
+		c := newOOClient(t, m0(t), nil)
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		// NewLogClient: valid and invalid options both fail with CANCELLED (beats CONFIG).
+		if lc, err := c.NewLogClient("s", LogClientOptions{}); lc != nil {
+			t.Fatal("expected nil log client")
+		} else {
+			assertClosedErr(t, err, "newLogClient")
+		}
+		if lc, err := c.NewLogClient("s", LogClientOptions{Batch: BatchOptions{MaxQueueSize: -1}}); lc != nil {
+			t.Fatal("expected nil log client")
+		} else {
+			assertClosedErr(t, err, "newLogClient")
+		}
+
+		// NewLogClientWith: nil exporter must fail with CANCELLED, not CONFIG.
+		if lc, err := c.NewLogClientWith(nil, LogClientOptions{}); lc != nil {
+			t.Fatal("expected nil log client")
+		} else {
+			assertClosedErr(t, err, "newLogClientWith")
+		}
+		exp := newLtExporter()
+		if lc, err := c.NewLogClientWith(exp, LogClientOptions{}); lc != nil {
+			t.Fatal("expected nil log client")
+		} else {
+			assertClosedErr(t, err, "newLogClientWith")
+		}
+		exp.mu.Lock()
+		shutdowns := exp.shutdowns
+		exp.mu.Unlock()
+		if shutdowns != 0 {
+			t.Fatalf("exporter must not be started or shut down when already closed: %d", shutdowns)
+		}
+
+		// InitTracing: valid config with SetGlobal (DisableSetGlobal=false) leaves globals untouched.
+		proc := &ttProcessor{}
+		if h, err := c.InitTracing(t.Context(), TracingConfig{
+			ServiceName:    "svc",
+			SpanProcessors: []sdktrace.SpanProcessor{proc},
+		}); h != nil {
+			t.Fatal("expected nil tracing handle")
+		} else {
+			assertClosedErr(t, err, "initTracing")
+		}
+		// InitTracing: invalid config still returns CANCELLED (beats CONFIG) and leaves globals untouched.
+		if h, err := c.InitTracing(t.Context(), TracingConfig{Protocol: Protocol("invalid")}); h != nil {
+			t.Fatal("expected nil tracing handle")
+		} else {
+			assertClosedErr(t, err, "initTracing")
+		}
+		if otel.GetTracerProvider() != sentinelTP {
+			t.Fatal("global tracer provider mutated after close")
+		}
+		if len(otel.GetTextMapPropagator().Fields()) != len(sentinelProp.Fields()) ||
+			otel.GetTextMapPropagator().Fields()[0] != sentinelProp.Fields()[0] {
+			t.Fatal("global propagator mutated after close")
+		}
+		proc.mu.Lock()
+		procShut := proc.shut
+		proc.mu.Unlock()
+		if procShut {
+			t.Fatal("span processor must not be started or shut down when already closed")
+		}
+
+		// Tail factories reject before argument validation and spawn no goroutines.
+		if h, err := c.LogQuery("").Tail(t.Context(), "", nil, TailOptions{}); h != nil {
+			t.Fatal("expected nil tail handle")
+		} else {
+			assertClosedErr(t, err, "logs.tail")
+		}
+		if h, err := c.LogQuery("").Tail(t.Context(), "", func(LogRecord) {}, TailOptions{}); h != nil {
+			t.Fatal("expected nil tail handle")
+		} else {
+			assertClosedErr(t, err, "logs.tail")
+		}
+		if h, err := c.Logs().Tail(t.Context(), " ", nil, LogTailOptions{}); h != nil {
+			t.Fatal("expected nil tail handle")
+		} else {
+			assertClosedErr(t, err, "logs.tail")
+		}
+		if h, err := c.Logs().Tail(t.Context(), "s", func(map[string]any) {}, LogTailOptions{}); h != nil {
+			t.Fatal("expected nil tail handle")
+		} else {
+			assertClosedErr(t, err, "logs.tail")
+		}
+
+		c.mu.Lock()
+		leaked := len(c.logClients) + len(c.tracingHandles) + len(c.tails)
+		c.mu.Unlock()
+		if leaked != 0 {
+			t.Fatalf("leaked resources on closed client: %d", leaked)
+		}
+	})
+
+	t.Run("close shuts down owned tracing handles and stops active tails", func(t *testing.T) {
+		prevTP, prevProp := otel.GetTracerProvider(), otel.GetTextMapPropagator()
+		t.Cleanup(func() {
+			otel.SetTracerProvider(prevTP)
+			otel.SetTextMapPropagator(prevProp)
+		})
+
+		m := newMock(t, nil)
+		m.handle("POST /api/default/_search", func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"hits":[]}`))
+		})
+		c := newOOClient(t, m.URL, nil)
+
+		procGlobal := &ttProcessor{}
+		hGlobal, err := c.InitTracing(t.Context(), TracingConfig{
+			ServiceName:    "svc-global",
+			Compression:    CompressionNone,
+			SpanProcessors: []sdktrace.SpanProcessor{procGlobal},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hGlobal.Config().DisableSetGlobal {
+			t.Fatal("expected DisableSetGlobal=false on returned config")
+		}
+		if otel.GetTracerProvider() != hGlobal.TracerProvider() {
+			t.Fatal("global tracer provider not installed")
+		}
+
+		wantErr := errors.New("processor shutdown boom")
+		procFail := &failingShutdownProcessor{err: wantErr}
+		hLocal, err := c.InitTracing(t.Context(), TracingConfig{
+			ServiceName:      "svc-local",
+			DisableSetGlobal: true,
+			Compression:      CompressionNone,
+			SpanProcessors:   []sdktrace.SpanProcessor{procFail},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !hLocal.Config().DisableSetGlobal {
+			t.Fatal("expected DisableSetGlobal=true on returned config")
+		}
+		if otel.GetTracerProvider() != hGlobal.TracerProvider() {
+			t.Fatal("DisableSetGlobal=true must not overwrite global tracer provider")
+		}
+
+		// Invalid tracing config on open client still returns ErrConfig.
+		if _, err := c.InitTracing(t.Context(), TracingConfig{}); !errors.Is(err, ErrConfig) {
+			t.Fatalf("invalid tracing config on open client: %v", err)
+		}
+
+		th, err := c.LogQuery("").Tail(t.Context(), "", func(LogRecord) {}, TailOptions{Interval: time.Hour})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		firstErr := c.Close()
+		secondErr := c.Close()
+		if !errors.Is(firstErr, wantErr) || !errors.Is(secondErr, wantErr) {
+			t.Fatalf("close errors = (%v, %v), want %v", firstErr, secondErr, wantErr)
+		}
+
+		procGlobal.mu.Lock()
+		globalShut := procGlobal.shut
+		procGlobal.mu.Unlock()
+		procFail.mu.Lock()
+		failShut := procFail.shut
+		procFail.mu.Unlock()
+		if !globalShut || !failShut {
+			t.Fatalf("tracing handles not shut down by Client.Close: global=%t fail=%t", globalShut, failShut)
+		}
+
+		// Tail handle was already stopped by Close(); calling Stop again returns immediately.
+		th.Stop()
+	})
+
+	t.Run("race-loss registration shuts down new resource without leaking", func(t *testing.T) {
+		t.Run("NewLogClient", func(t *testing.T) {
+			c := newOOClient(t, m0(t), nil)
+			c.beforeRegister = func() { _ = c.Close() }
+			lc, err := c.NewLogClient("s", LogClientOptions{})
+			if lc != nil {
+				t.Fatal("expected nil log client")
+			}
+			assertClosedErr(t, err, "newLogClient")
+			c.mu.Lock()
+			n := len(c.logClients)
+			c.mu.Unlock()
+			if n != 0 {
+				t.Fatalf("leaked %d log clients", n)
+			}
+		})
+
+		t.Run("NewLogClientWith", func(t *testing.T) {
+			c := newOOClient(t, m0(t), nil)
+			c.beforeRegister = func() { _ = c.Close() }
+			exp := newLtExporter()
+			lc, err := c.NewLogClientWith(exp, LogClientOptions{})
+			if lc != nil {
+				t.Fatal("expected nil log client")
+			}
+			assertClosedErr(t, err, "newLogClientWith")
+			exp.mu.Lock()
+			shutdowns := exp.shutdowns
+			exp.mu.Unlock()
+			if shutdowns != 1 {
+				t.Fatalf("expected newly created log client to be shut down once, got %d", shutdowns)
+			}
+			c.mu.Lock()
+			n := len(c.logClients)
+			c.mu.Unlock()
+			if n != 0 {
+				t.Fatalf("leaked %d log clients", n)
+			}
+		})
+
+		t.Run("InitTracing", func(t *testing.T) {
+			prevTP, prevProp := otel.GetTracerProvider(), otel.GetTextMapPropagator()
+			sentinelTP := sdktrace.NewTracerProvider()
+			sentinelProp := propagation.NewCompositeTextMapPropagator(propagation.Baggage{})
+			otel.SetTracerProvider(sentinelTP)
+			otel.SetTextMapPropagator(sentinelProp)
+			t.Cleanup(func() {
+				otel.SetTracerProvider(prevTP)
+				otel.SetTextMapPropagator(prevProp)
+				_ = sentinelTP.Shutdown(context.Background())
+			})
+
+			c := newOOClient(t, m0(t), nil)
+			c.beforeRegister = func() { _ = c.Close() }
+			proc := &ttProcessor{}
+			h, err := c.InitTracing(t.Context(), TracingConfig{
+				ServiceName:    "svc-race",
+				Compression:    CompressionNone,
+				SpanProcessors: []sdktrace.SpanProcessor{proc},
+			})
+			if h != nil {
+				t.Fatal("expected nil tracing handle")
+			}
+			assertClosedErr(t, err, "initTracing")
+			proc.mu.Lock()
+			shut := proc.shut
+			proc.mu.Unlock()
+			if !shut {
+				t.Fatal("expected newly created tracing handle to be shut down on race loss")
+			}
+			if otel.GetTracerProvider() != sentinelTP {
+				t.Fatal("global tracer provider mutated on race loss")
+			}
+			if len(otel.GetTextMapPropagator().Fields()) != len(sentinelProp.Fields()) ||
+				otel.GetTextMapPropagator().Fields()[0] != sentinelProp.Fields()[0] {
+				t.Fatal("global propagator mutated on race loss")
+			}
+			c.mu.Lock()
+			n := len(c.tracingHandles)
+			c.mu.Unlock()
+			if n != 0 {
+				t.Fatalf("leaked %d tracing handles", n)
+			}
+		})
+
+		t.Run("Tail", func(t *testing.T) {
+			c := newOOClient(t, m0(t), nil)
+			c.beforeRegister = func() { _ = c.Close() }
+			h, err := c.LogQuery("").Tail(t.Context(), "", func(LogRecord) {}, TailOptions{Interval: time.Hour})
+			if h != nil {
+				t.Fatal("expected nil tail handle")
+			}
+			assertClosedErr(t, err, "logs.tail")
+			c.mu.Lock()
+			n := len(c.tails)
+			c.mu.Unlock()
+			if n != 0 {
+				t.Fatalf("leaked %d tail handles", n)
+			}
+		})
+	})
+
+	t.Run("concurrent close and factory calls are race-free", func(t *testing.T) {
+		m := newMock(t, nil)
+		m.handle("POST /api/default/_search", func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"hits":[]}`))
+		})
+		for range 8 {
+			c := newOOClient(t, m.URL, nil)
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(5)
+			go func() {
+				defer wg.Done()
+				<-start
+				if _, err := c.NewLogClient("s", LogClientOptions{}); err != nil && !errors.Is(err, ErrCancelled) {
+					t.Errorf("NewLogClient: %v", err)
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				if _, err := c.NewLogClientWith(newLtExporter(), LogClientOptions{}); err != nil && !errors.Is(err, ErrCancelled) {
+					t.Errorf("NewLogClientWith: %v", err)
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				if _, err := c.InitTracing(t.Context(), TracingConfig{ServiceName: "svc", DisableSetGlobal: true, Compression: CompressionNone}); err != nil && !errors.Is(err, ErrCancelled) {
+					t.Errorf("InitTracing: %v", err)
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				if _, err := c.LogQuery("").Tail(t.Context(), "", func(LogRecord) {}, TailOptions{Interval: time.Hour}); err != nil && !errors.Is(err, ErrCancelled) {
+					t.Errorf("Tail: %v", err)
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				_ = c.Close()
+			}()
+			close(start)
+			wg.Wait()
+			_ = c.Close()
+
+			c.mu.Lock()
+			leaked := len(c.logClients) + len(c.tracingHandles) + len(c.tails)
+			c.mu.Unlock()
+			if leaked != 0 {
+				t.Fatalf("leaked %d resources after concurrent close", leaked)
+			}
+		}
+	})
 }

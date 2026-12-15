@@ -127,10 +127,18 @@ impl LogQueryClient for OpenObserveLogQuery {
         on_record: RecordCallback,
         opts: TailOptions,
     ) -> Result<TailHandle> {
+        self.client.ensure_open("logs.tail")?;
         if is_sql_query(query) {
             tokio::runtime::Handle::try_current()
                 .map_err(|_| Error::config("logs.tail must be called inside a tokio runtime"))?;
-            return Ok(poll_tail(Arc::new(self.clone()), query, on_record, opts));
+            let handle = poll_tail(Arc::new(self.clone()), query, on_record, opts);
+            let closing = handle.clone();
+            self.client.register_close("logs.tail", move || {
+                Box::pin(async move {
+                    closing.stop();
+                })
+            })?;
+            return Ok(handle);
         }
         let tail = LogTailOptions {
             filter: (!query.trim().is_empty()).then(|| format!("match_all({})", sql_string(query))),

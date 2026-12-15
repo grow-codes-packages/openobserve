@@ -1,7 +1,7 @@
 // Skeleton created by sdk-kit 0.1.0; owned by this repository (edit freely).
 //! `OpenObserveClient`: entry point of the SDK (SPEC §2.4) and its service modules.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
@@ -40,6 +40,7 @@ struct Inner {
     transport: HttpTransport,
     authorization: Option<Secret>,
     on_close: CloseGroup,
+    closing: Mutex<bool>,
 }
 
 #[derive(Deserialize)]
@@ -140,6 +141,7 @@ impl OpenObserveClient {
                 transport,
                 authorization,
                 on_close: CloseGroup::new(),
+                closing: Mutex::new(false),
             }),
         })
     }
@@ -164,7 +166,45 @@ impl OpenObserveClient {
     where
         F: FnOnce() -> BoxFuture<'static, ()> + Send + 'static,
     {
+        let _ = self.register_close("onClose", f);
+    }
+
+    pub(crate) fn ensure_open(&self, operation: &str) -> Result<()> {
+        if self.is_closed() {
+            return Err(Error::cancelled(format!("{operation}: client is closed")));
+        }
+        Ok(())
+    }
+
+    /// Registers `f` to run on [`close`](Self::close) if the client is still open. If the
+    /// client closed concurrently, runs `f` on the current tokio runtime to release the resource
+    /// without leaking it and returns `CANCELLED`.
+    pub(crate) fn register_close<F>(&self, operation: &str, f: F) -> Result<()>
+    where
+        F: FnOnce() -> BoxFuture<'static, ()> + Send + 'static,
+    {
+        self.register_close_with(operation, || {}, f)
+    }
+
+    /// Like [`register_close`](Self::register_close), running `on_open` under the close lock
+    /// right before returning `Ok(())` so side effects (such as installing OTel globals) only
+    /// happen when registration wins the race against [`close`](Self::close).
+    pub(crate) fn register_close_with<O, F>(&self, operation: &str, on_open: O, f: F) -> Result<()>
+    where
+        O: FnOnce(),
+        F: FnOnce() -> BoxFuture<'static, ()> + Send + 'static,
+    {
+        let closing = self.inner.closing.lock().unwrap_or_else(|e| e.into_inner());
+        if *closing || self.inner.on_close.is_closed() || self.inner.transport.is_closed() {
+            drop(closing);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(f());
+            }
+            return Err(Error::cancelled(format!("{operation}: client is closed")));
+        }
+        on_open();
         self.inner.on_close.register(f);
+        Ok(())
     }
 
     /// An authenticated request (`Authorization: Basic …` when credentials are configured).
@@ -261,8 +301,10 @@ impl OpenObserveClient {
     }
 
     /// A batching [`LogClient`] that exports to one stream. It is flushed and closed by
-    /// [`close`](Self::close). Must be called inside a tokio runtime.
+    /// [`close`](Self::close). Must be called inside a tokio runtime; returns `CANCELLED` once
+    /// the client is closed.
     pub fn log_client(&self, opts: LogClientOptions) -> Result<BatchingLogClient> {
+        self.ensure_open("logClient")?;
         let stream = opts
             .stream
             .unwrap_or_else(|| self.config().stream().to_string());
@@ -273,11 +315,11 @@ impl OpenObserveClient {
             .min_severity(opts.min_severity)
             .build()?;
         let closing = client.clone();
-        self.on_close(move || {
+        self.register_close("logClient", move || {
             Box::pin(async move {
                 let _ = closing.close().await;
             })
-        });
+        })?;
         Ok(client)
     }
 
@@ -296,15 +338,72 @@ impl OpenObserveClient {
         OpenObserveTraceQuery::new(self.clone(), stream)
     }
 
-    /// Flushes and closes every log client made by [`log_client`](Self::log_client), then
-    /// closes the transport. Idempotent.
+    /// Flushes and closes every log client made by [`log_client`](Self::log_client), shuts down
+    /// every tracing pipeline made by [`init_tracing`](Self::init_tracing) and stops active
+    /// tails, then closes the transport. Idempotent.
     pub async fn close(&self) {
+        {
+            let mut closing = self.inner.closing.lock().unwrap_or_else(|e| e.into_inner());
+            *closing = true;
+        }
         self.inner.on_close.close().await;
         self.inner.transport.close();
     }
 
     /// Whether [`OpenObserveClient::close`] was called.
     pub fn is_closed(&self) -> bool {
-        self.inner.transport.is_closed()
+        *self.inner.closing.lock().unwrap_or_else(|e| e.into_inner())
+            || self.inner.on_close.is_closed()
+            || self.inner.transport.is_closed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+    use crate::core::ErrorCode;
+
+    #[tokio::test]
+    async fn register_close_on_closed_client_cleans_up_and_returns_cancelled() {
+        let client = OpenObserveClient::new(OpenObserveConfig::builder().build().unwrap()).unwrap();
+        client.close().await;
+
+        let cleaned = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cleaned);
+        let err = client
+            .register_close("logClient", move || {
+                Box::pin(async move {
+                    flag.store(true, Ordering::SeqCst);
+                })
+            })
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Cancelled);
+        assert!(!err.is_retryable());
+        assert_eq!(err.message(), "logClient: client is closed");
+
+        for _ in 0..50 {
+            if cleaned.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(cleaned.load(Ordering::SeqCst));
+
+        let late_on_close = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&late_on_close);
+        client.on_close(move || {
+            Box::pin(async move {
+                flag.store(true, Ordering::SeqCst);
+            })
+        });
+        for _ in 0..50 {
+            if late_on_close.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(late_on_close.load(Ordering::SeqCst));
     }
 }

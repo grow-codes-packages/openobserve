@@ -307,6 +307,41 @@ async fn log_clients_are_flushed_on_close() {
 }
 
 #[tokio::test]
+async fn log_client_after_close_returns_cancelled_before_config_validation() {
+    let server = MockServer::start().await;
+    let c = client(&server);
+    c.close().await;
+
+    let err = c.log_client(LogClientOptions::default()).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Cancelled);
+    assert!(!err.is_retryable());
+    assert_eq!(err.message(), "logClient: client is closed");
+
+    // Closed check runs before BatchOptions config validation.
+    let invalid = LogClientOptions::default()
+        .stream(" ")
+        .batch(sdk::logging::BatchOptions::default().max_queue_size(0));
+    let err = c.log_client(invalid).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Cancelled);
+    assert!(!err.is_retryable());
+    assert_eq!(err.message(), "logClient: client is closed");
+
+    assert!(requests(&server).await.is_empty());
+}
+
+#[test]
+fn log_client_after_close_outside_runtime_returns_cancelled() {
+    let c = Client::new(Config::builder().build().unwrap()).unwrap();
+    tokio::runtime::Runtime::new().unwrap().block_on(c.close());
+
+    // Outside a tokio runtime, an open client returns CONFIG; a closed client must return CANCELLED.
+    let err = c.log_client(LogClientOptions::default()).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Cancelled);
+    assert!(!err.is_retryable());
+    assert_eq!(err.message(), "logClient: client is closed");
+}
+
+#[tokio::test]
 async fn module_accessors() {
     let server = MockServer::start().await;
     let c = client(&server);

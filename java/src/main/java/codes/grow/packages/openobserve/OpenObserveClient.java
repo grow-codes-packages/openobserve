@@ -66,7 +66,27 @@ public final class OpenObserveClient implements AutoCloseable {
     this.config = config;
     Set<String> runtimeSecrets = ConcurrentHashMap.newKeySet();
     this.transport = new HttpTransport(config.toTransportConfig(() -> List.copyOf(runtimeSecrets)));
-    this.api = new Api(config, transport, runtimeSecrets);
+    this.api =
+        new Api(
+            config,
+            transport,
+            runtimeSecrets,
+            new Api.Lifecycle() {
+              @Override
+              public void ensureOpen(String operation) {
+                OpenObserveClient.this.ensureOpen(operation);
+              }
+
+              @Override
+              public void register(AutoCloseable resource, String operation) {
+                OpenObserveClient.this.register(resource, operation);
+              }
+
+              @Override
+              public void unregister(AutoCloseable resource) {
+                OpenObserveClient.this.unregister(resource);
+              }
+            });
     this.logs = new Logs(api);
     this.streams = new Streams(api);
     this.admin = new Admin(api);
@@ -121,13 +141,52 @@ public final class OpenObserveClient implements AutoCloseable {
   }
 
   /**
-   * Registers a resource (watcher, renewer, batch processor) closed with the client.
+   * Registers a resource (watcher, renewer, batch processor) closed with the client. If the client
+   * is already closed, the resource is closed immediately and {@link CancelledException} is thrown.
    *
    * @param resource the resource
+   * @throws CancelledException when the client is closed
    */
   public void register(AutoCloseable resource) {
+    register(resource, "register");
+  }
+
+  void register(AutoCloseable resource, String operation) {
+    boolean rejected = false;
     synchronized (resources) {
-      resources.add(resource);
+      if (closed.get()) {
+        rejected = true;
+      } else {
+        resources.add(resource);
+      }
+    }
+    if (rejected) {
+      closeQuietly(resource);
+      throw closedException(operation);
+    }
+  }
+
+  void unregister(AutoCloseable resource) {
+    synchronized (resources) {
+      resources.remove(resource);
+    }
+  }
+
+  private void ensureOpen(String operation) {
+    if (closed.get()) {
+      throw closedException(operation);
+    }
+  }
+
+  private static CancelledException closedException(String operation) {
+    return new CancelledException(operation + ": client is closed");
+  }
+
+  private static void closeQuietly(AutoCloseable resource) {
+    try {
+      resource.close();
+    } catch (Exception ignored) {
+      // best effort: close must not throw
     }
   }
 
@@ -211,8 +270,14 @@ public final class OpenObserveClient implements AutoCloseable {
    * @param stream stream name (null = the configured stream)
    * @param otlp true for the OTLP exporter
    * @return the exporter
+   * @throws CancelledException when the client is closed
    */
   public LogExporter logExporter(String stream, boolean otlp) {
+    ensureOpen("logExporter");
+    return createLogExporter(stream, otlp);
+  }
+
+  private LogExporter createLogExporter(String stream, boolean otlp) {
     String s = stream == null ? config.stream() : stream;
     return otlp ? new OtlpLogExporter(api, s) : new JsonLogExporter(api, s);
   }
@@ -222,8 +287,10 @@ public final class OpenObserveClient implements AutoCloseable {
    * {@link #close()} flushes and closes it.
    *
    * @return the log client
+   * @throws CancelledException when the client is closed
    */
   public BatchingLogClient logClient() {
+    ensureOpen("logClient");
     return logClient(LogClientOptions.defaults());
   }
 
@@ -232,30 +299,37 @@ public final class OpenObserveClient implements AutoCloseable {
    *
    * @param options stream, protocol, batching, resource and redaction
    * @return the log client
+   * @throws CancelledException when the client is closed
    */
   public BatchingLogClient logClient(LogClientOptions options) {
+    ensureOpen("logClient");
     LogClientOptions o = options == null ? LogClientOptions.defaults() : options;
     BatchingLogClient client =
         BatchingLogClient.builder(
-                logExporter(
+                createLogExporter(
                     o.stream().orElse(null), o.protocol() == LogClientOptions.Protocol.OTLP))
             .batchOptions(o.batchOptions())
             .resource(o.resource())
             .redaction(o.redaction())
             .build();
-    register(client);
+    register(client, "logClient");
     return client;
   }
 
   /**
    * Starts OpenTelemetry tracing that exports to OpenObserve with this client's configuration (see
-   * {@link OpenObserveTracing}); call {@link TracingHandle#shutdown()} before exit.
+   * {@link OpenObserveTracing}). {@link #close()} shuts the handle down if it has not already been
+   * shut down via {@link TracingHandle#shutdown()}.
    *
    * @param tracing tracing configuration
    * @return the handle
+   * @throws CancelledException when the client is closed
    */
   public TracingHandle initTracing(TracingConfig tracing) {
-    return OpenObserveTracing.initTracing(config, tracing);
+    ensureOpen("initTracing");
+    TracingHandle handle = OpenObserveTracing.initTracing(config, tracing);
+    register(handle, "initTracing");
+    return handle;
   }
 
   /**
@@ -338,24 +412,21 @@ public final class OpenObserveClient implements AutoCloseable {
   }
 
   /**
-   * Flushes and closes every log client and registered resource, then the transport. Idempotent.
+   * Flushes and closes every log client, tracing handle and registered resource, then the
+   * transport. Idempotent.
    */
   @Override
   public void close() {
-    if (!closed.compareAndSet(false, true)) {
-      return;
-    }
     List<AutoCloseable> copy;
     synchronized (resources) {
+      if (!closed.compareAndSet(false, true)) {
+        return;
+      }
       copy = new ArrayList<>(resources);
       resources.clear();
     }
     for (AutoCloseable r : copy) {
-      try {
-        r.close();
-      } catch (Exception ignored) {
-        // best effort: close must not throw
-      }
+      closeQuietly(r);
     }
     transport.close();
   }

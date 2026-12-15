@@ -1,5 +1,6 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  CancelledError,
   OpenObserveClient,
   OpenObserveLogExporter,
   OpenObserveOtlpLogExporter,
@@ -166,6 +167,48 @@ describe("OpenObserveLogQuery", () => {
     });
     await expect.poll(() => b.length, { timeout: 5000 }).toBeGreaterThanOrEqual(1);
     h3.stop();
+    expect(errors).toEqual([]);
+  });
+
+  it("tail rejects both SQL and text queries on a previously obtained LogQueryClient after close", async () => {
+    const client = new OpenObserveClient({ url: "http://127.0.0.1:1", stream: "s" });
+    const q = client.logQuery();
+    await client.close();
+
+    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+    try {
+      for (const query of ["SELECT * FROM s", "needle"]) {
+        let thrown: unknown;
+        try {
+          q.tail(query, () => undefined);
+        } catch (err) {
+          thrown = err;
+        }
+        expect(thrown).toBeInstanceOf(CancelledError);
+        expect(thrown).toMatchObject({
+          code: "CANCELLED",
+          retryable: false,
+          message: "logs.tail: client is closed",
+        });
+      }
+      expect(setTimeoutSpy).not.toHaveBeenCalled();
+    } finally {
+      setTimeoutSpy.mockRestore();
+    }
+  });
+
+  it("client.close() stops active SQL tails created via logQuery().tail", async () => {
+    const { s, client } = await setup(() => ({ status: 200, body: { hits: [] } }));
+    const errors: unknown[] = [];
+    client.logQuery().tail("SELECT * FROM x", () => undefined, {
+      intervalMs: 5,
+      onError: (e) => errors.push(e),
+    });
+    await expect.poll(() => s.requests.length, { timeout: 5000 }).toBeGreaterThanOrEqual(1);
+    await client.close();
+    const countAfterClose = s.requests.length;
+    await new Promise((r) => setTimeout(r, 30));
+    expect(s.requests.length).toBe(countAfterClose);
     expect(errors).toEqual([]);
   });
 });

@@ -2,7 +2,9 @@
 // `/api/{org}/v1/traces` with Basic auth and the `stream-name` header (API.md §5).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
+use opentelemetry::propagation::TextMapCompositePropagator;
 use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
 
 use crate::config::OpenObserveConfig;
@@ -249,16 +251,153 @@ pub fn init_tracing(config: impl Into<OpenObserveTracingConfig>) -> Result<Traci
     })
 }
 
+/// Lets the global propagator share the handle's composite propagator.
+#[derive(Debug)]
+struct SharedPropagator(Arc<TextMapCompositePropagator>);
+
+impl opentelemetry::propagation::TextMapPropagator for SharedPropagator {
+    fn inject_context(
+        &self,
+        cx: &opentelemetry::Context,
+        injector: &mut dyn opentelemetry::propagation::Injector,
+    ) {
+        self.0.inject_context(cx, injector)
+    }
+
+    fn extract_with_context(
+        &self,
+        cx: &opentelemetry::Context,
+        extractor: &dyn opentelemetry::propagation::Extractor,
+    ) -> opentelemetry::Context {
+        self.0.extract_with_context(cx, extractor)
+    }
+
+    fn fields(&self) -> opentelemetry::propagation::text_map_propagator::FieldIter<'_> {
+        self.0.fields()
+    }
+}
+
 impl OpenObserveClient {
     /// [`init_tracing`] with this client's configuration; `stream` defaults to the config's
-    /// `traces_stream`.
+    /// `traces_stream`. The returned handle is shut down by [`OpenObserveClient::close`];
+    /// returns `CANCELLED` once the client is closed.
     pub fn init_tracing(
         &self,
         tracing: TracingConfig,
         stream: Option<&str>,
     ) -> Result<TracingHandle> {
-        let mut config = OpenObserveTracingConfig::new(tracing).openobserve(self.config().clone());
+        self.ensure_open("initTracing")?;
+        let want_global = tracing.set_global;
+        let mut config = OpenObserveTracingConfig::new(tracing.with_set_global(false))
+            .openobserve(self.config().clone());
         config.stream = stream.map(str::to_string);
-        init_tracing(config)
+        let handle = init_tracing(config)?;
+        self.commit_tracing_handle(handle, want_global)
+    }
+
+    fn commit_tracing_handle(
+        &self,
+        handle: TracingHandle,
+        set_global: bool,
+    ) -> Result<TracingHandle> {
+        let closing = handle.clone();
+        let installed = handle.clone();
+        self.register_close_with(
+            "initTracing",
+            move || {
+                if set_global {
+                    opentelemetry::global::set_tracer_provider(installed.tracer_provider());
+                    opentelemetry::global::set_text_map_propagator(SharedPropagator(
+                        installed.propagator(),
+                    ));
+                }
+            },
+            move || {
+                Box::pin(async move {
+                    let _ = closing.shutdown().await;
+                })
+            },
+        )?;
+        Ok(handle)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use opentelemetry::trace::{Span as _, TraceContextExt as _, Tracer as _};
+
+    use super::*;
+    use crate::core::ErrorCode;
+    use crate::tracing::{extract, inject};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn init_tracing_close_race_does_not_mutate_globals_and_open_commit_installs_them() {
+        let cfg = OpenObserveConfig::builder().build().unwrap();
+        let closed_client = OpenObserveClient::new(cfg.clone()).unwrap();
+
+        // Simulate a handle constructed just before `close()` won the race.
+        let raced_handle = init_tracing(
+            OpenObserveTracingConfig::new(TracingConfig::new("raced").with_set_global(false))
+                .openobserve(cfg.clone()),
+        )
+        .unwrap();
+        closed_client.close().await;
+
+        assert!(!opentelemetry::global::tracer("race-check")
+            .start("before")
+            .span_context()
+            .is_valid());
+        assert_eq!(
+            opentelemetry::global::get_text_map_propagator(|p| p.fields().count()),
+            0
+        );
+
+        let err = closed_client
+            .commit_tracing_handle(raced_handle.clone(), true)
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Cancelled);
+        assert!(!err.is_retryable());
+        assert_eq!(err.message(), "initTracing: client is closed");
+
+        // OTel globals must remain untouched when registration loses the close race.
+        assert!(!opentelemetry::global::tracer("race-check")
+            .start("after")
+            .span_context()
+            .is_valid());
+        assert_eq!(
+            opentelemetry::global::get_text_map_propagator(|p| p.fields().count()),
+            0
+        );
+
+        // The losing handle must still be shut down without leaking.
+        for _ in 0..100 {
+            if raced_handle.is_shutdown() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(raced_handle.is_shutdown());
+
+        // On an open client, `set_global(true)` installs both provider and propagator and
+        // `close()` shuts the handle down.
+        let open_client = OpenObserveClient::new(cfg).unwrap();
+        let handle = open_client
+            .init_tracing(TracingConfig::new("global-ok").with_set_global(true), None)
+            .unwrap();
+        let span = opentelemetry::global::tracer("global-ok").start("active");
+        assert!(span.span_context().is_valid());
+        assert!(opentelemetry::global::get_text_map_propagator(|p| p.fields().count()) > 0);
+        let cx = opentelemetry::Context::current_with_span(span);
+        let mut carrier = HashMap::new();
+        {
+            let _guard = cx.attach();
+            inject(&mut carrier);
+        }
+        assert!(carrier.contains_key("traceparent"));
+        let extracted = extract(&carrier);
+        assert!(extracted.span().span_context().is_valid());
+
+        open_client.close().await;
+        assert!(handle.is_shutdown());
     }
 }

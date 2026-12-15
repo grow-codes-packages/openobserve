@@ -11,6 +11,7 @@ import {
   ValidationError,
 } from "./core/index.js";
 import { type OpenObserveConfig, normalizeStreamName } from "./config.js";
+import type { TailHandle } from "./logging/index.js";
 
 /** Per-call options of every I/O method. */
 export interface CallOptions {
@@ -22,6 +23,8 @@ export interface CallOptions {
 export interface ClientContext {
   readonly transport: HttpTransport;
   readonly config: OpenObserveConfig;
+  ensureOpen(operation: string): void;
+  trackTail(handle: TailHandle, operation: string): TailHandle;
 }
 
 /** Stream types of OpenObserve. */

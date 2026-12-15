@@ -1,7 +1,8 @@
 import { inspect } from "node:util";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   AuthenticationError,
+  CancelledError,
   ConfigError,
   NotFoundError,
   OpenObserveClient,
@@ -232,11 +233,151 @@ describe("OpenObserveClient core", () => {
     }
   });
 
-  it("logQuery and traceQuery default to the config streams", () => {
+  it("logQuery and traceQuery default to the config streams", async () => {
     const client = new OpenObserveClient({ stream: "A", tracesStream: "B" });
     expect(client.logQuery().stream).toBe("a");
     expect(client.logQuery("Other").stream).toBe("other");
     expect(client.traces.stream).toBe("b");
     expect(client.traceQuery("T.2").stream).toBe("t_2");
+    await client.close();
+  });
+
+  it("closed client rejects factories and RPCs with CANCELLED before validation or timers", async () => {
+    const client = new OpenObserveClient({ url: "http://127.0.0.1:1", ...creds });
+    await client.close();
+
+    const expectCancelled = (fn: () => unknown, operation: string): void => {
+      let thrown: unknown;
+      try {
+        fn();
+      } catch (err) {
+        thrown = err;
+      }
+      expect(thrown).toBeInstanceOf(CancelledError);
+      expect(thrown).not.toBeInstanceOf(ConfigError);
+      const err = thrown as CancelledError;
+      expect(err.code).toBe("CANCELLED");
+      expect(err.retryable).toBe(false);
+      expect(err.message).toBe(`${operation}: client is closed`);
+    };
+
+    const setIntervalSpy = vi.spyOn(globalThis, "setInterval");
+    try {
+      // Invalid batch/tracing/stream options must still fail with CANCELLED (not CONFIG/VALIDATION).
+      expectCancelled(() => client.logClient({ batch: { flushIntervalMs: 0 } }), "logClient");
+      expectCancelled(() => client.logClient(), "logClient");
+      expectCancelled(() => client.logExporter(), "logExporter");
+      expectCancelled(() => client.initTracing({ serviceName: " " }), "initTracing");
+      expectCancelled(() => client.logQuery(" "), "logQuery");
+      expectCancelled(() => client.traceQuery(" "), "traceQuery");
+      expect(setIntervalSpy).not.toHaveBeenCalled();
+    } finally {
+      setIntervalSpy.mockRestore();
+    }
+
+    for (const [call, op] of [
+      [() => client.health(), "health"],
+      [() => client.ping(), "ping"],
+      [() => client.serverVersion(), "serverVersion"],
+    ] as const) {
+      const err = await call().catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(CancelledError);
+      expect(err).toMatchObject({
+        code: "CANCELLED",
+        retryable: false,
+        message: `${op}: client is closed`,
+      });
+    }
+  });
+
+  it("enforces closed state immediately while close() is in progress and when transport is closed", async () => {
+    let requestArrived!: () => void;
+    const arrived = new Promise<void>((resolve) => {
+      requestArrived = resolve;
+    });
+    let releaseResponse!: () => void;
+    const released = new Promise<void>((resolve) => {
+      releaseResponse = resolve;
+    });
+    const s = await server(async () => {
+      requestArrived();
+      await released;
+      return fx("ingestJson.ok");
+    });
+
+    const client = new OpenObserveClient({ url: s.url, ...creds, stream: "sdk_logs_6moiazbq" });
+    const query = client.logQuery();
+    const logs = client.logClient({ batch: { flushIntervalMs: 60_000 } });
+    logs.send({ message: "in-flight" });
+
+    const closing = client.close();
+    await arrived;
+    // Transport is still open so the tracked log client can finish flushing,
+    // yet new client-bound operations are already rejected with CANCELLED.
+    expect(client.transport.closed).toBe(false);
+    expect(client.close()).toBe(closing);
+
+    const setIntervalSpy = vi.spyOn(globalThis, "setInterval");
+    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+    try {
+      expect(() => client.logClient({ batch: { flushIntervalMs: 0 } })).toThrow(CancelledError);
+      expect(() => client.logClient()).toThrow("logClient: client is closed");
+      expect(() => client.initTracing({ serviceName: " " })).toThrow(
+        "initTracing: client is closed",
+      );
+      expect(() => client.logExporter()).toThrow("logExporter: client is closed");
+      expect(() => client.logQuery(" ")).toThrow("logQuery: client is closed");
+      expect(() => client.traceQuery(" ")).toThrow("traceQuery: client is closed");
+      expect(() => client.logs.tail(" ", () => undefined)).toThrow("logs.tail: client is closed");
+      expect(() => query.tail("SELECT * FROM sdk_logs_6moiazbq", () => undefined)).toThrow(
+        "logs.tail: client is closed",
+      );
+      expect(() => query.tail("needle", () => undefined)).toThrow("logs.tail: client is closed");
+      expect(setIntervalSpy).not.toHaveBeenCalled();
+      expect(setTimeoutSpy).not.toHaveBeenCalled();
+    } finally {
+      setIntervalSpy.mockRestore();
+      setTimeoutSpy.mockRestore();
+    }
+    await expect(client.ping()).rejects.toMatchObject({
+      code: "CANCELLED",
+      retryable: false,
+      message: "ping: client is closed",
+    });
+
+    releaseResponse();
+    await closing;
+    expect(client.transport.closed).toBe(true);
+    expect(logs.stats().sent).toBe(1);
+
+    // Direct transport closure also enforces closed state on client factories.
+    const direct = new OpenObserveClient({ url: "http://127.0.0.1:1" });
+    await direct.transport.close();
+    expect(() => direct.logClient()).toThrow("logClient: client is closed");
+    expect(() => direct.initTracing({ serviceName: "svc" })).toThrow(
+      "initTracing: client is closed",
+    );
+    await direct.close();
+
+    // If client.close() races inside logClient option resolution, the created client is shut down.
+    const racing = new OpenObserveClient({ url: "http://127.0.0.1:1" });
+    let raceClose: Promise<void> | undefined;
+    const clearIntervalSpy = vi.spyOn(globalThis, "clearInterval");
+    try {
+      expect(() =>
+        racing.logClient({
+          batch: {
+            get flushIntervalMs(): number {
+              raceClose = racing.close();
+              return 60_000;
+            },
+          },
+        }),
+      ).toThrow("logClient: client is closed");
+      await raceClose;
+      expect(clearIntervalSpy).toHaveBeenCalled();
+    } finally {
+      clearIntervalSpy.mockRestore();
+    }
   });
 });

@@ -8,6 +8,7 @@ and ``init_tracing()``.
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Mapping
 from types import TracebackType
@@ -131,7 +132,6 @@ class OpenObserveClient:
             self.config, known_secrets=self._ctx.known_secrets, http_transport=http_transport
         )
         self._ctx.transport = self._transport
-        self._log_clients: list[BatchingLogClient] = []
         #: Logs ingestion and SQL search.
         self.logs = OpenObserveLogs(self._ctx)
         #: Stream management.
@@ -228,7 +228,7 @@ class OpenObserveClient:
             redaction=redaction,
             correlate=correlate,
         )
-        self._log_clients.append(log_client)
+        self._resources.register(log_client.close, operation=_LOG_CLIENT)
         return log_client
 
     def init_tracing(self, config: TracingConfig, *, stream: str | None = None) -> TracingHandle:
@@ -244,9 +244,6 @@ class OpenObserveClient:
 
     def close(self) -> None:
         """Flush log clients, stop background resources and close connections (idempotent)."""
-        clients, self._log_clients = self._log_clients, []
-        for log_client in clients:
-            log_client.close()
         self._resources.stop_all()
         self._transport.close()
 
@@ -287,6 +284,7 @@ class AsyncOpenObserveClient:
             self.config, known_secrets=self._ctx.known_secrets, http_transport=http_transport
         )
         self._ctx.transport = self._transport
+        self._log_clients_lock = threading.Lock()
         self._log_clients: list[AsyncBatchingLogClient] = []
         self.logs = AsyncOpenObserveLogs(self._ctx)
         self.streams = AsyncOpenObserveStreams(self._ctx)
@@ -364,7 +362,10 @@ class AsyncOpenObserveClient:
             redaction=redaction,
             correlate=correlate,
         )
-        self._log_clients.append(log_client)
+        with self._log_clients_lock:
+            if self._resources.closed:
+                raise CancelledError(f"{_LOG_CLIENT}: client is closed")
+            self._log_clients.append(log_client)
         return log_client
 
     def init_tracing(self, config: TracingConfig, *, stream: str | None = None) -> TracingHandle:
@@ -376,10 +377,11 @@ class AsyncOpenObserveClient:
 
     async def aclose(self) -> None:
         """Flush log clients, stop background resources and close connections (idempotent)."""
-        clients, self._log_clients = self._log_clients, []
+        self._resources.stop_all()
+        with self._log_clients_lock:
+            clients, self._log_clients = self._log_clients, []
         for log_client in clients:
             await log_client.close()
-        self._resources.stop_all()
         await self._transport.aclose()
 
     close = aclose

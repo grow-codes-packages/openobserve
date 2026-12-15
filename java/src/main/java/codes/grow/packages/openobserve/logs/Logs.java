@@ -572,6 +572,7 @@ public final class Logs {
    */
   public TailHandle tail(
       String stream, Consumer<Map<String, Object>> onRow, LogTailOptions options) {
+    api.ensureOpen("logs.tail");
     String s = Values.stream("logs.tail", stream);
     if (onRow == null) {
       throw new ValidationException("logs.tail: onRow is required");

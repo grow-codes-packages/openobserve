@@ -211,6 +211,7 @@ public final class OpenObserveLogQuery implements LogQueryClient {
    */
   @Override
   public TailHandle tail(String query, Consumer<LogRecord> onRecord, TailOptions options) {
+    api.ensureOpen("logs.tail");
     if (onRecord == null) {
       throw new ValidationException("logs.tail: onRecord is required");
     }

@@ -271,12 +271,23 @@ func otlpAnyValue(v AttrValue) map[string]any {
 // NewLogClient starts a batching LogClient that writes to stream ("" =
 // Config.Stream) through the _json exporter. Client.Close flushes and closes it.
 func (c *Client) NewLogClient(stream string, opts LogClientOptions) (*BatchingLogClient, error) {
-	return c.NewLogClientWith(c.NewJSONLogExporter(stream), opts)
+	const op = "newLogClient"
+	if err := c.checkOpen(op); err != nil {
+		return nil, err
+	}
+	return c.newLogClientWith(op, c.NewJSONLogExporter(stream), opts)
 }
 
 // NewLogClientWith starts a batching LogClient over exporter (for example
 // NewOTLPLogExporter). Client.Close flushes and closes it.
 func (c *Client) NewLogClientWith(exporter LogExporter, opts LogClientOptions) (*BatchingLogClient, error) {
+	return c.newLogClientWith("newLogClientWith", exporter, opts)
+}
+
+func (c *Client) newLogClientWith(op string, exporter LogExporter, opts LogClientOptions) (*BatchingLogClient, error) {
+	if err := c.checkOpen(op); err != nil {
+		return nil, err
+	}
 	if exporter == nil {
 		return nil, ConfigError("log exporter is required")
 	}
@@ -284,8 +295,11 @@ func (c *Client) NewLogClientWith(exporter LogExporter, opts LogClientOptions) (
 	if err != nil {
 		return nil, err
 	}
-	c.mu.Lock()
-	c.logClients = append(c.logClients, lc)
-	c.mu.Unlock()
+	if !c.registerLogClient(lc) {
+		ctx, cancel := context.WithTimeout(context.Background(), c.cfg.TotalTimeout)
+		defer cancel()
+		_ = lc.Close(ctx)
+		return nil, closedError(op)
+	}
 	return lc, nil
 }

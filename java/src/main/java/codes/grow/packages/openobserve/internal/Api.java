@@ -1,6 +1,7 @@
 package codes.grow.packages.openobserve.internal;
 
 import codes.grow.packages.openobserve.OpenObserveConfig;
+import codes.grow.packages.openobserve.core.CancelledException;
 import codes.grow.packages.openobserve.core.ErrorCode;
 import codes.grow.packages.openobserve.core.HttpTransport;
 import codes.grow.packages.openobserve.core.Json;
@@ -17,6 +18,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -37,21 +39,65 @@ public final class Api {
   /** Client error statuses mapped here (the transport handles 408, 429 and 5xx). */
   private static final int[] MAPPED_STATUSES = {400, 401, 403, 404, 405, 409, 412, 413, 415, 422};
 
+  /** Client lifecycle hooks used by service modules that start background resources. */
+  public interface Lifecycle {
+    /**
+     * Fails with {@link CancelledException} if the owning client is closed.
+     *
+     * @param operation operation name for the error message
+     */
+    void ensureOpen(String operation);
+
+    /**
+     * Registers a resource to be closed with the owning client; if already closed, closes it
+     * immediately and throws {@link CancelledException}.
+     *
+     * @param resource resource to track
+     * @param operation operation name for the error message
+     */
+    void register(AutoCloseable resource, String operation);
+
+    /**
+     * Removes a resource that was already stopped by the caller.
+     *
+     * @param resource tracked resource
+     */
+    void unregister(AutoCloseable resource);
+  }
+
   private final OpenObserveConfig config;
   private final HttpTransport transport;
   private final Set<String> runtimeSecrets;
+  private final Lifecycle lifecycle;
 
   /**
-   * Creates the helper.
+   * Creates the helper wired to the owning client's lifecycle.
+   *
+   * @param config validated configuration
+   * @param transport the client's transport
+   * @param runtimeSecrets mutable set of secrets learned at run time (service-account tokens)
+   * @param lifecycle client lifecycle hooks
+   */
+  public Api(
+      OpenObserveConfig config,
+      HttpTransport transport,
+      Set<String> runtimeSecrets,
+      Lifecycle lifecycle) {
+    this.config = config;
+    this.transport = transport;
+    this.runtimeSecrets = runtimeSecrets;
+    this.lifecycle = Objects.requireNonNull(lifecycle, "lifecycle");
+  }
+
+  /**
+   * Creates the helper with a default transport-backed lifecycle.
    *
    * @param config validated configuration
    * @param transport the client's transport
    * @param runtimeSecrets mutable set of secrets learned at run time (service-account tokens)
    */
   public Api(OpenObserveConfig config, HttpTransport transport, Set<String> runtimeSecrets) {
-    this.config = config;
-    this.transport = transport;
-    this.runtimeSecrets = runtimeSecrets;
+    this(config, transport, runtimeSecrets, transportLifecycle(transport));
   }
 
   /**
@@ -62,6 +108,61 @@ public final class Api {
    */
   public Api(OpenObserveConfig config, HttpTransport transport) {
     this(config, transport, ConcurrentHashMap.newKeySet());
+  }
+
+  private static Lifecycle transportLifecycle(HttpTransport transport) {
+    return new Lifecycle() {
+      @Override
+      public void ensureOpen(String operation) {
+        if (transport.isClosed()) {
+          throw new CancelledException(operation + ": client is closed");
+        }
+      }
+
+      @Override
+      public void register(AutoCloseable resource, String operation) {
+        if (transport.isClosed()) {
+          try {
+            resource.close();
+          } catch (Exception ignored) {
+            // best effort: close must not mask cancellation
+          }
+          throw new CancelledException(operation + ": client is closed");
+        }
+      }
+
+      @Override
+      public void unregister(AutoCloseable resource) {}
+    };
+  }
+
+  /**
+   * Fails with {@link CancelledException} if the owning client is closed.
+   *
+   * @param operation operation name for the error message
+   */
+  public void ensureOpen(String operation) {
+    lifecycle.ensureOpen(operation);
+  }
+
+  /**
+   * Registers a background resource with the owning client; if the client is already closed, closes
+   * it immediately and throws {@link CancelledException}.
+   *
+   * @param resource resource to close with the client
+   * @param operation operation name for the error message
+   */
+  public void register(AutoCloseable resource, String operation) {
+    lifecycle.register(resource, operation);
+  }
+
+  /**
+   * Unregisters a resource once stopped by the caller.
+   *
+   * @param resource tracked resource
+   */
+  public void unregister(AutoCloseable resource) {
+    lifecycle.unregister(resource);
   }
 
   /**

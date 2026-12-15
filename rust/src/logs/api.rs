@@ -825,10 +825,17 @@ impl OpenObserveLogs {
         on_row: RowCallback,
         opts: LogTailOptions,
     ) -> Result<TailHandle> {
+        self.client.ensure_open("logs.tail")?;
         let name = stream_name(stream, "logs.tail")?;
         tokio::runtime::Handle::try_current()
             .map_err(|_| Error::config("logs.tail must be called inside a tokio runtime"))?;
         let handle = TailHandle::new();
+        let closing = handle.clone();
+        self.client.register_close("logs.tail", move || {
+            Box::pin(async move {
+                closing.stop();
+            })
+        })?;
         let h = handle.clone();
         let logs = self.clone();
         tokio::spawn(async move {
