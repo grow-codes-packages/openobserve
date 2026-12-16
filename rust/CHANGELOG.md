@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1](https://github.com/grow-codes-packages/openobserve/compare/rust-v0.2.0...rust-v0.2.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* fail tracing and log-client factories with CANCELLED on closed client (GRO-1479) ([#33](https://github.com/grow-codes-packages/openobserve/issues/33)) ([b23325d](https://github.com/grow-codes-packages/openobserve/commit/b23325d68ec09e4b2c60fb76725a807882eeb671))
+
 ## [0.2.0](https://github.com/grow-codes-packages/openobserve/compare/rust-v0.1.1...rust-v0.2.0) (2026-11-20)
 
 

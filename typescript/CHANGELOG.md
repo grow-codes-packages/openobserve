@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.2.1](https://github.com/grow-codes-packages/openobserve/compare/typescript-v0.2.0...typescript-v0.2.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* fail tracing and log-client factories with CANCELLED on closed client (GRO-1479) ([#33](https://github.com/grow-codes-packages/openobserve/issues/33)) ([b23325d](https://github.com/grow-codes-packages/openobserve/commit/b23325d68ec09e4b2c60fb76725a807882eeb671))
+
+
+### Dependencies
+
+* **typescript:** Bump cross-spawn from 7.0.6 to 7.1.2 in /typescript ([#26](https://github.com/grow-codes-packages/openobserve/issues/26)) ([dc736ce](https://github.com/grow-codes-packages/openobserve/commit/dc736ce7355a8f60415de2007134b96442492c1b))
+* **typescript:** Bump the typescript group across 1 directory with 5 updates ([#24](https://github.com/grow-codes-packages/openobserve/issues/24)) ([38be9d6](https://github.com/grow-codes-packages/openobserve/commit/38be9d6518536041626491cb780975b796472f73))
+
 ## [0.2.0](https://github.com/grow-codes-packages/openobserve/compare/typescript-v0.1.2...typescript-v0.2.0) (2026-11-20)
 
 
