@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.2.1](https://github.com/grow-codes-packages/openobserve/compare/java-v0.2.0...java-v0.2.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* fail tracing and log-client factories with CANCELLED on closed client (GRO-1479) ([#33](https://github.com/grow-codes-packages/openobserve/issues/33)) ([b23325d](https://github.com/grow-codes-packages/openobserve/commit/b23325d68ec09e4b2c60fb76725a807882eeb671))
+
+
+### Dependencies
+
+* **java:** Bump org.apache.maven:apache-maven from 3.10.1 to 3.10.2 in /java in the java group across 1 directory ([#25](https://github.com/grow-codes-packages/openobserve/issues/25)) ([fc5dba6](https://github.com/grow-codes-packages/openobserve/commit/fc5dba6804e093522b1b0fb4d138b7adaadaf5a8))
+
 ## [0.2.0](https://github.com/grow-codes-packages/openobserve/compare/java-v0.1.2...java-v0.2.0) (2026-11-20)
 
 

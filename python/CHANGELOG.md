@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.3.0](https://github.com/grow-codes-packages/openobserve/compare/python-v0.2.0...python-v0.3.0) (2026-12-16)
+
+
+### Features
+
+* **python:** tracing and log-client factories on a closed client raise CANCELLED ([#27](https://github.com/grow-codes-packages/openobserve/issues/27)) ([e7beb60](https://github.com/grow-codes-packages/openobserve/commit/e7beb6059b5763054232b0b91442aed9b2e4541e))
+
+
+### Bug Fixes
+
+* fail tracing and log-client factories with CANCELLED on closed client (GRO-1479) ([#33](https://github.com/grow-codes-packages/openobserve/issues/33)) ([b23325d](https://github.com/grow-codes-packages/openobserve/commit/b23325d68ec09e4b2c60fb76725a807882eeb671))
+
 ## [0.2.0](https://github.com/grow-codes-packages/openobserve/compare/python-v0.1.1...python-v0.2.0) (2026-11-20)
 
 
